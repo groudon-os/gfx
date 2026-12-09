@@ -8,10 +8,6 @@ import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/blur_shadow.asm" as effects
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Public Constants & Error Codes
 // ============================================================================
@@ -83,65 +79,9 @@ GRAD_CONIC         = 2
 GRAD_FLAG_SRGB     = 128
 
 // ============================================================================
-// Public & Internal Structs (layout=c, compile-time assert verified)
+// Internal Structs (layout=c, compile-time assert verified)
+// Public structs (PackEntry, Diagnostic, RenderSpec) are defined canonically in vector.asm.
 // ============================================================================
-
-struct PackEntry, layout=c
-    payload_ptr:  u64       // +0
-    payload_len:  u32       // +8
-    raw_len:      u32       // +12
-    kind:         u8        // +16
-    flags:        u8        // +17
-    nominal_size: u16       // +18
-    _pad:         u32       // +20
-end
-assert PackEntry.SIZE         == 24
-assert PackEntry.ALIGN        == 8
-assert PackEntry.payload_ptr  == 0
-assert PackEntry.payload_len  == 8
-assert PackEntry.raw_len      == 12
-assert PackEntry.kind         == 16
-assert PackEntry.flags        == 17
-assert PackEntry.nominal_size == 18
-
-struct Diagnostic, layout=c
-    error_code: u32         // +0
-    line:       u32         // +4
-    column:     u32         // +8
-    _pad:       u32         // +12
-end
-assert Diagnostic.SIZE       == 16
-assert Diagnostic.ALIGN      == 4
-assert Diagnostic.error_code == 0
-assert Diagnostic.line       == 4
-assert Diagnostic.column     == 8
-
-struct RenderSpec, layout=c
-    src_ptr:     u64        // +0
-    src_len:     u64        // +8
-    scratch_ptr: u64        // +16
-    scratch_len: u64        // +24
-    dst_x:       i32        // +32
-    dst_y:       i32        // +36
-    dst_width:   i32        // +40
-    dst_height:  i32        // +44
-    tint_argb:   u32        // +48
-    flags:       u32        // +52
-    out_diag:    u64        // +56
-end
-assert RenderSpec.SIZE        == 64
-assert RenderSpec.ALIGN       == 8
-assert RenderSpec.src_ptr     == 0
-assert RenderSpec.src_len     == 8
-assert RenderSpec.scratch_ptr == 16
-assert RenderSpec.scratch_len == 24
-assert RenderSpec.dst_x       == 32
-assert RenderSpec.dst_y       == 36
-assert RenderSpec.dst_width   == 40
-assert RenderSpec.dst_height  == 44
-assert RenderSpec.tint_argb   == 48
-assert RenderSpec.flags       == 52
-assert RenderSpec.out_diag    == 56
 
 // 2D affine matrix in Q32.16: x' = a*x + c*y + e, y' = b*x + d*y + f
 struct Matrix2D, layout=c
@@ -1258,28 +1198,28 @@ mat_invert:
 
             // Compute scaled determinant in Q16:
             //   det = (a_s * d_s - b_s * c_s) = det_true * 2^(-2*sc)
-            a0 = mem64[m + Matrix2D.a]
-            a1 = mem64[m + Matrix2D.d]
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                    asr @a1, @a1, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                    sar @a1, cl
-                end
+                a1 := sc
+                a0 = mem64[m + Matrix2D.a]
+                invoke math.shift_arith_right_var_64
+                t0 := r0
+                a0 = mem64[m + Matrix2D.d]
+                invoke math.shift_arith_right_var_64
+                a1 := r0
+                a0 := t0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                    lsl @a1, @a1, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                    shl @a1, cl
-                end
+                a1 := sc
+                a1 = -a1
+                a0 = mem64[m + Matrix2D.a]
+                invoke math.shift_left_var_64
+                t0 := r0
+                a0 = mem64[m + Matrix2D.d]
+                invoke math.shift_left_var_64
+                a1 := r0
+                a0 := t0
+            else
+                a0 = mem64[m + Matrix2D.a]
+                a1 = mem64[m + Matrix2D.d]
             end
             invoke math.fixed_mul_q16
             if r1 ~= 0 then
@@ -1287,28 +1227,28 @@ mat_invert:
             end
             det := r0
 
-            a0 = mem64[m + Matrix2D.b]
-            a1 = mem64[m + Matrix2D.c]
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                    asr @a1, @a1, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                    sar @a1, cl
-                end
+                a1 := sc
+                a0 = mem64[m + Matrix2D.b]
+                invoke math.shift_arith_right_var_64
+                t0 := r0
+                a0 = mem64[m + Matrix2D.c]
+                invoke math.shift_arith_right_var_64
+                a1 := r0
+                a0 := t0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                    lsl @a1, @a1, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                    shl @a1, cl
-                end
+                a1 := sc
+                a1 = -a1
+                a0 = mem64[m + Matrix2D.b]
+                invoke math.shift_left_var_64
+                t0 := r0
+                a0 = mem64[m + Matrix2D.c]
+                invoke math.shift_left_var_64
+                a1 := r0
+                a0 := t0
+            else
+                a0 = mem64[m + Matrix2D.b]
+                a1 = mem64[m + Matrix2D.c]
             end
             invoke math.fixed_mul_q16
             if r1 ~= 0 then
@@ -1325,21 +1265,14 @@ mat_invert:
             //   sc < 0 -> overflow-check & shift result LEFT by -sc
             a0 = mem64[m + Matrix2D.d]
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                end
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+                a0 := r0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                end
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_left_var_64
+                a0 := r0
             end
             a1 := det
             invoke math.fixed_div_q16
@@ -1347,56 +1280,38 @@ mat_invert:
                 goto .fail
             end
             if sc >s 0 then
-                if_arch aarch64
-                    asr @r0, @r0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @r0, cl
-                end
-            elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
                 a0 := r0
-                if a0 <s 0 then
-                    a0 = -a0
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+            elseif sc <s 0 then
+                t1 := r0
+                t0 := r0
+                if t0 <s 0 then
+                    t0 = -t0
                 end
-                movi @t0, math.FIXED_MAX
-                if_arch aarch64
-                    lsr @t0, @t0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shr @t0, cl
-                end
-                if a0 >u t0 then
+                movi @a0, math.FIXED_MAX
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_arith_right_var_64
+                if t0 >u r0 then
                     goto .fail
                 end
-                if_arch aarch64
-                    lsl @r0, @r0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @r0, cl
-                end
+                a0 := t1
+                invoke math.shift_left_var_64
             end
             mem64[stack + frame.ia] = r0
 
             a0 = mem64[m + Matrix2D.b]
             a0 = -a0
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                end
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+                a0 := r0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                end
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_left_var_64
+                a0 := r0
             end
             a1 := det
             invoke math.fixed_div_q16
@@ -1404,56 +1319,38 @@ mat_invert:
                 goto .fail
             end
             if sc >s 0 then
-                if_arch aarch64
-                    asr @r0, @r0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @r0, cl
-                end
-            elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
                 a0 := r0
-                if a0 <s 0 then
-                    a0 = -a0
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+            elseif sc <s 0 then
+                t1 := r0
+                t0 := r0
+                if t0 <s 0 then
+                    t0 = -t0
                 end
-                movi @t0, math.FIXED_MAX
-                if_arch aarch64
-                    lsr @t0, @t0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shr @t0, cl
-                end
-                if a0 >u t0 then
+                movi @a0, math.FIXED_MAX
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_arith_right_var_64
+                if t0 >u r0 then
                     goto .fail
                 end
-                if_arch aarch64
-                    lsl @r0, @r0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @r0, cl
-                end
+                a0 := t1
+                invoke math.shift_left_var_64
             end
             mem64[stack + frame.ib] = r0
 
             a0 = mem64[m + Matrix2D.c]
             a0 = -a0
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                end
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+                a0 := r0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                end
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_left_var_64
+                a0 := r0
             end
             a1 := det
             invoke math.fixed_div_q16
@@ -1461,55 +1358,37 @@ mat_invert:
                 goto .fail
             end
             if sc >s 0 then
-                if_arch aarch64
-                    asr @r0, @r0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @r0, cl
-                end
-            elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
                 a0 := r0
-                if a0 <s 0 then
-                    a0 = -a0
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+            elseif sc <s 0 then
+                t1 := r0
+                t0 := r0
+                if t0 <s 0 then
+                    t0 = -t0
                 end
-                movi @t0, math.FIXED_MAX
-                if_arch aarch64
-                    lsr @t0, @t0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shr @t0, cl
-                end
-                if a0 >u t0 then
+                movi @a0, math.FIXED_MAX
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_arith_right_var_64
+                if t0 >u r0 then
                     goto .fail
                 end
-                if_arch aarch64
-                    lsl @r0, @r0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @r0, cl
-                end
+                a0 := t1
+                invoke math.shift_left_var_64
             end
             mem64[stack + frame.ic] = r0
 
             a0 = mem64[m + Matrix2D.a]
             if sc >s 0 then
-                if_arch aarch64
-                    asr @a0, @a0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @a0, cl
-                end
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+                a0 := r0
             elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
-                if_arch aarch64
-                    lsl @a0, @a0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @a0, cl
-                end
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_left_var_64
+                a0 := r0
             end
             a1 := det
             invoke math.fixed_div_q16
@@ -1517,35 +1396,24 @@ mat_invert:
                 goto .fail
             end
             if sc >s 0 then
-                if_arch aarch64
-                    asr @r0, @r0, @sc
-                elseif_arch x86_64
-                    mov rcx, @sc
-                    sar @r0, cl
-                end
-            elseif sc <s 0 then
-                t1 := sc
-                t1 = -t1
                 a0 := r0
-                if a0 <s 0 then
-                    a0 = -a0
+                a1 := sc
+                invoke math.shift_arith_right_var_64
+            elseif sc <s 0 then
+                t1 := r0
+                t0 := r0
+                if t0 <s 0 then
+                    t0 = -t0
                 end
-                movi @t0, math.FIXED_MAX
-                if_arch aarch64
-                    lsr @t0, @t0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shr @t0, cl
-                end
-                if a0 >u t0 then
+                movi @a0, math.FIXED_MAX
+                a1 := sc
+                a1 = -a1
+                invoke math.shift_arith_right_var_64
+                if t0 >u r0 then
                     goto .fail
                 end
-                if_arch aarch64
-                    lsl @r0, @r0, @t1
-                elseif_arch x86_64
-                    mov rcx, @t1
-                    shl @r0, cl
-                end
+                a0 := t1
+                invoke math.shift_left_var_64
             end
             mem64[stack + frame.id] = r0
 
@@ -1738,38 +1606,19 @@ compute_max_sv_q16:
 
             // Scale down a, b, c, d by sc
             if p ~= 0 then
-                t0 = mem64[stack + frame.a_v]
-                if_arch aarch64
-                    asr @t0, @t0, @p
-                elseif_arch x86_64
-                    mov rcx, @p
-                    sar @t0, cl
-                end
-                mem64[stack + frame.a_v] = t0
-                t0 = mem64[stack + frame.b_v]
-                if_arch aarch64
-                    asr @t0, @t0, @p
-                elseif_arch x86_64
-                    mov rcx, @p
-                    sar @t0, cl
-                end
-                mem64[stack + frame.b_v] = t0
-                t0 = mem64[stack + frame.c_v]
-                if_arch aarch64
-                    asr @t0, @t0, @p
-                elseif_arch x86_64
-                    mov rcx, @p
-                    sar @t0, cl
-                end
-                mem64[stack + frame.c_v] = t0
-                t0 = mem64[stack + frame.d_v]
-                if_arch aarch64
-                    asr @t0, @t0, @p
-                elseif_arch x86_64
-                    mov rcx, @p
-                    sar @t0, cl
-                end
-                mem64[stack + frame.d_v] = t0
+                a1 := p
+                a0 = mem64[stack + frame.a_v]
+                invoke math.shift_arith_right_var_64
+                mem64[stack + frame.a_v] = r0
+                a0 = mem64[stack + frame.b_v]
+                invoke math.shift_arith_right_var_64
+                mem64[stack + frame.b_v] = r0
+                a0 = mem64[stack + frame.c_v]
+                invoke math.shift_arith_right_var_64
+                mem64[stack + frame.c_v] = r0
+                a0 = mem64[stack + frame.d_v]
+                invoke math.shift_arith_right_var_64
+                mem64[stack + frame.d_v] = r0
             end
 
             // col1 = a^2 + b^2, col2 = c^2 + d^2 (each <= 2^45)
@@ -1824,12 +1673,9 @@ compute_max_sv_q16:
 
             p = mem64[stack + frame.sc]
             if p ~= 0 then
-                if_arch aarch64
-                    lsl @r0, @r0, @p
-                elseif_arch x86_64
-                    mov rcx, @p
-                    shl @r0, cl
-                end
+                a0 := r0
+                a1 := p
+                invoke math.shift_left_var_64
             end
         end
         ret
@@ -5293,12 +5139,9 @@ _dash_and_stroke_contour:
                 a0 += a1
                 invoke math.isqrt_64
                 if step ~= 0 then
-                    if_arch aarch64
-                        lsl @r0, @r0, @step
-                    elseif_arch x86_64
-                        mov rcx, @step
-                        shl @r0, cl
-                    end
+                    a0 := r0
+                    a1 := step
+                    invoke math.shift_left_var_64
                 end
                 slen := r0
                 if slen == 0 then

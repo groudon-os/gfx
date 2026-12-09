@@ -22,10 +22,6 @@ import "std/compress/deflate.asm" as deflate
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Public Constants
 // ============================================================================
@@ -417,6 +413,7 @@ end
 // Public API contracts
 
 // init(service: *Service, pack_ptr: *const u8, pack_len: u64, cache_ptr: *u8, cache_cap: u64) -> err: u64
+// hydro: function init(service: *Service, pack_ptr: *const u8, pack_len: u64, cache_ptr: *u8, cache_cap: u64): u64
 contract init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
@@ -426,6 +423,7 @@ contract init
 end
 
 // reset_cache(service: *Service)
+// hydro: function reset_cache(service: *Service)
 contract reset_cache
     inputs    abi.arg0
     outputs   none
@@ -434,7 +432,8 @@ contract reset_cache
     stack_net 0
 end
 
-// line_metrics(service: *Service, face: u32, ppem_q6: u32, out_metrics: *LineMetrics) -> err: u64
+// line_metrics(service: *const Service, face: u32, ppem_q6: u32, out_metrics: *LineMetrics) -> err: u64
+// hydro: function line_metrics(service: *const Service, face: u32, ppem_q6: u32, out_metrics: *LineMetrics): u64
 contract line_metrics
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
@@ -443,7 +442,8 @@ contract line_metrics
     stack_net 0
 end
 
-// measure_text(service: *Service, params: *DrawParams, text_ptr: *const u8, text_len: u64) -> width_q6: i32
+// measure_text(service: *const Service, params: *const DrawParams, text_ptr: *const u8, text_len: u64) -> width_q6: i32
+// hydro: function measure_text(service: *const Service, params: *const DrawParams, text_ptr: *const u8, text_len: u64): i32
 contract measure_text
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
@@ -452,7 +452,8 @@ contract measure_text
     stack_net 0
 end
 
-// draw_text(service: *Service, surf: *blit.BlitSurface, params: *DrawParams, text_ptr: *const u8, text_len: u64) -> end_x_q6: i32
+// draw_text(service: *Service, surf: *blit.BlitSurface, params: *const DrawParams, text_ptr: *const u8, text_len: u64) -> end_x_q6: i32
+// hydro: function draw_text(service: *Service, surf: *blit.BlitSurface, params: *const DrawParams, text_ptr: *const u8, text_len: u64): i32
 contract draw_text
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
@@ -461,7 +462,8 @@ contract draw_text
     stack_net 0
 end
 
-// stats(service: *Service, out_stats: *Stats)
+// stats(service: *const Service, out_stats: *Stats)
+// hydro: function stats(service: *const Service, out_stats: *Stats)
 contract stats
     inputs    abi.arg0, abi.arg1
     outputs   none
@@ -602,9 +604,14 @@ _decode_utf8:
                         t1 &= 0x3F
                         lead |= t1
                         if lead >=u 0x800 then
-                            r_cp := lead
-                            r_adv = 3
-                            ret
+                            // Reject UTF-16 surrogates U+D800..U+DFFF per RFC 3629
+                            t1 := lead
+                            t1 >>= 11
+                            if t1 ~= 0x1B then
+                                r_cp := lead
+                                r_adv = 3
+                                ret
+                            end
                         end
                     end
                 end

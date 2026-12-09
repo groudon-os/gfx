@@ -8,10 +8,6 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Constants & Caller-Owned Structs
 // ============================================================================
@@ -48,6 +44,7 @@ assert ShadowSpec.alpha         == 28
 // blur_box_separable(pixels: *u32, width: u32, height: u32, stride_px: u32, radius: u32, scratch_row: *u32)
 // Exact sliding-window O(W*H) separable horizontal + vertical box blur in-place on premultiplied ARGB8888.
 // Caller supplies scratch_row of at least max(width, height) * 4 bytes.
+// hydro: function blur_box_separable(pixels: *u32, width: u32, height: u32, stride_px: u32, radius: u32, scratch_row: *u32)
 contract blur_box_separable
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
     outputs   none
@@ -56,8 +53,9 @@ contract blur_box_separable
     stack_net 0
 end
 
-// draw_elevation_shadow(surf: *BlitSurface, spec: *ShadowSpec)
+// draw_elevation_shadow(surf: *blit.BlitSurface, spec: *const ShadowSpec)
 // Multi-layer elementary-style soft rounded drop shadow clipped to surf.clip_*, skipping opaque caster interior.
+// hydro: function draw_elevation_shadow(surf: *blit.BlitSurface, spec: *const ShadowSpec)
 contract draw_elevation_shadow
     inputs    abi.arg0, abi.arg1
     outputs   none

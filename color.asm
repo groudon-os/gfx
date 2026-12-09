@@ -4,10 +4,6 @@
 // Regions: rodata (IEC 61966-2-1 LUTs + Aqua/Silver/Black ramps), text (routines)
 // Single source of truth shared by FontService, GVEC v1, and surface.asm.
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Theme, Accent, Shade & Neutral Palette Constants (Spec 14 §4)
 // ============================================================================
@@ -51,6 +47,7 @@ BLACK_900       = 0xFF000000
 // ============================================================================
 
 // to_linear12(srgb_u8: u32) -> lin12: u32 (0..4095, IEC 61966-2-1)
+// hydro: function to_linear12(srgb_u8: u32): u32
 contract to_linear12
     inputs    abi.arg0
     outputs   abi.ret0
@@ -60,6 +57,7 @@ contract to_linear12
 end
 
 // from_linear12(lin12: u32) -> srgb_u8: u32 (0..255, IEC 61966-2-1)
+// hydro: function from_linear12(lin12: u32): u32
 contract from_linear12
     inputs    abi.arg0
     outputs   abi.ret0
@@ -69,6 +67,7 @@ contract from_linear12
 end
 
 // accent_shade(accent_id: u32, shade_idx: u32) -> argb: u32 (0xFFRRGGBB; Blue 500 fallback)
+// hydro: function accent_shade(accent_id: u32, shade_idx: u32): u32
 contract accent_shade
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -78,6 +77,7 @@ contract accent_shade
 end
 
 // blend_straight_over(dst_argb: u32, src_rgb: u32, alpha_u8: u32) -> out_argb: u32
+// hydro: function blend_straight_over(dst_argb: u32, src_rgb: u32, alpha_u8: u32): u32
 contract blend_straight_over
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
@@ -88,6 +88,7 @@ end
 
 // blend_linear_over(dst_argb: u32, src_argb: u32, coverage_u8: u32) -> out_argb: u32
 // True 12-bit linear-light source-over compositing (Spec 13 §10), outputting encoded sRGB ARGB.
+// hydro: function blend_linear_over(dst_argb: u32, src_argb: u32, coverage_u8: u32): u32
 contract blend_linear_over
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
@@ -98,6 +99,7 @@ end
 
 // lerp_linear_rgb(c0_argb: u32, c1_argb: u32, t_u16: u32) -> out_argb: u32
 // Premultiplied linear-light color interpolation for GVEC gradients (Spec 13 §7, t_u16 in 0..65535).
+// hydro: function lerp_linear_rgb(c0_argb: u32, c1_argb: u32, t_u16: u32): u32
 contract lerp_linear_rgb
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0

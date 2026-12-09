@@ -8,10 +8,6 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Constants & Caller-Owned Structs
 // ============================================================================
@@ -129,7 +125,8 @@ contract _corner_hits16
     stack_net 0
 end
 
-// draw_bordered_box_ex(surf: *BlitSurface, spec: *CornerBoxSpec)
+// draw_bordered_box_ex(surf: *blit.BlitSurface, spec: *const CornerBoxSpec)
+// hydro: function draw_bordered_box_ex(surf: *blit.BlitSurface, spec: *const CornerBoxSpec)
 contract draw_bordered_box_ex
     inputs    abi.arg0, abi.arg1
     outputs   none
@@ -147,7 +144,8 @@ contract _draw_box_impl
     stack_net 0
 end
 
-// draw_rounded_box(surf: *BlitSurface, spec: *RoundedBoxSpec)
+// draw_rounded_box(surf: *blit.BlitSurface, spec: *const RoundedBoxSpec)
+// hydro: function draw_rounded_box(surf: *blit.BlitSurface, spec: *const RoundedBoxSpec)
 contract draw_rounded_box
     inputs    abi.arg0, abi.arg1
     outputs   none
@@ -156,7 +154,8 @@ contract draw_rounded_box
     stack_net 0
 end
 
-// draw_bordered_box(surf: *BlitSurface, spec: *RoundedBoxSpec)
+// draw_bordered_box(surf: *blit.BlitSurface, spec: *const RoundedBoxSpec)
+// hydro: function draw_bordered_box(surf: *blit.BlitSurface, spec: *const RoundedBoxSpec)
 contract draw_bordered_box
     inputs    abi.arg0, abi.arg1
     outputs   none
@@ -167,6 +166,7 @@ end
 
 // draw_line_segment(surf: *BlitSurface, x0_q4: i32, y0_q4: i32, x1_q4: i32, y1_q4: i32, thickness_q4: i32, argb: u32)
 // 7-argument C-ABI routine: argb passed in w6 (aapcs64) or [rsp+8] (sysv_x64).
+// Note: omitted from Hydro FFI annotations because Hydro caps imported functions at 6 parameters.
 contract draw_line_segment
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
     outputs   none
@@ -175,7 +175,8 @@ contract draw_line_segment
     stack_net 0
 end
 
-// blit_retina(surf: *BlitSurface, spec: *RetinaBlitSpec)
+// blit_retina(surf: *blit.BlitSurface, spec: *const RetinaBlitSpec)
+// hydro: function blit_retina(surf: *blit.BlitSurface, spec: *const RetinaBlitSpec)
 contract blit_retina
     inputs    abi.arg0, abi.arg1
     outputs   none

@@ -3,10 +3,6 @@
 // Portable dual-arch (`sysv_x64` + `aapcs64`), 100% PIC.
 // Regions: rodata (LUTs), text (routines)
 
-if_arch x86
-    bits 64
-end
-
 // ============================================================================
 // Constants
 // ============================================================================
@@ -28,6 +24,7 @@ DEG_360_Q16 = 23592960              // 360 * 65536
 // ============================================================================
 
 // divide_unsigned_32(num: u32, den: u32) -> quot: u32 (0 if den == 0)
+// hydro: function divide_unsigned_32(num: u32, den: u32): u32
 contract divide_unsigned_32
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -37,6 +34,7 @@ contract divide_unsigned_32
 end
 
 // divide_signed_32(num: i32, den: i32) -> quot: i32 (sign-extended; 0 if den == 0)
+// hydro: function divide_signed_32(num: i32, den: i32): i32
 contract divide_signed_32
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -46,6 +44,7 @@ contract divide_signed_32
 end
 
 // divide_unsigned_64(num: u64, den: u64) -> quot: u64 (0 if den == 0)
+// hydro: function divide_unsigned_64(num: u64, den: u64): u64
 contract divide_unsigned_64
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -55,6 +54,7 @@ contract divide_unsigned_64
 end
 
 // divide_signed_64(num: i64, den: i64) -> quot: i64 (0 if den == 0; INT64_MIN/-1 -> INT64_MIN)
+// hydro: function divide_signed_64(num: i64, den: i64): i64
 contract divide_signed_64
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -64,6 +64,7 @@ contract divide_signed_64
 end
 
 // isqrt_32(n: u32) -> root: u32 (floor(sqrt(n)))
+// hydro: function isqrt_32(n: u32): u32
 contract isqrt_32
     inputs    abi.arg0
     outputs   abi.ret0
@@ -73,6 +74,7 @@ contract isqrt_32
 end
 
 // isqrt_64(n: u64) -> root: u64 (floor(sqrt(n)))
+// hydro: function isqrt_64(n: u64): u64
 contract isqrt_64
     inputs    abi.arg0
     outputs   abi.ret0
@@ -82,6 +84,7 @@ contract isqrt_64
 end
 
 // scale_q16(value: i32, scale_q16: u32) -> px: i32 (rounded half-up, symmetric negatives)
+// hydro: function scale_q16(value: i32, scale_q16: u32): i32
 contract scale_q16
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -91,6 +94,7 @@ contract scale_q16
 end
 
 // scale_q16_min1(value: i32, scale_q16: u32) -> px: i32 (clamped >= 1)
+// hydro: function scale_q16_min1(value: i32, scale_q16: u32): i32
 contract scale_q16_min1
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -100,6 +104,7 @@ contract scale_q16_min1
 end
 
 // px_to_pt_q8(px: i32, scale_q16: u32) -> pt_q8: i32 (rounded Q24.8 points)
+// hydro: function px_to_pt_q8(px: i32, scale_q16: u32): i32
 contract px_to_pt_q8
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -109,6 +114,7 @@ contract px_to_pt_q8
 end
 
 // px_to_pt(px: i32, scale_q16: u32) -> pt: i32 (rounded integer points)
+// hydro: function px_to_pt(px: i32, scale_q16: u32): i32
 contract px_to_pt
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -119,6 +125,7 @@ end
 
 // fixed_mul_q16(a: i64, b: i64) -> (result: i64, overflow: u64)
 // Exact 128-bit signed (a * b + round) >> 16; overflow=1 if outside [-2^47, 2^47 - 1].
+// hydro: function fixed_mul_q16(a: i64, b: i64): (i64, u64)
 contract fixed_mul_q16
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0, abi.ret1
@@ -129,6 +136,7 @@ end
 
 // fixed_div_q16(a: i64, b: i64) -> (result: i64, overflow: u64)
 // Exact 128-bit signed ((a << 16) + round) / b; overflow=1 on b==0 or outside [-2^47, 2^47 - 1].
+// hydro: function fixed_div_q16(a: i64, b: i64): (i64, u64)
 contract fixed_div_q16
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0, abi.ret1
@@ -138,6 +146,7 @@ contract fixed_div_q16
 end
 
 // sine_degrees_q16(deg_q16: i64) -> sin_q16: i64 (error <= 2/65536 across full i64 range)
+// hydro: function sine_degrees_q16(deg_q16: i64): i64
 contract sine_degrees_q16
     inputs    abi.arg0
     outputs   abi.ret0
@@ -147,6 +156,7 @@ contract sine_degrees_q16
 end
 
 // cosine_degrees_q16(deg_q16: i64) -> cos_q16: i64
+// hydro: function cosine_degrees_q16(deg_q16: i64): i64
 contract cosine_degrees_q16
     inputs    abi.arg0
     outputs   abi.ret0
@@ -156,6 +166,7 @@ contract cosine_degrees_q16
 end
 
 // atan2_degrees_q16(dy: i64, dx: i64) -> deg_q16: i64 in [0, 360*65536) (clockwise, y-down)
+// hydro: function atan2_degrees_q16(dy: i64, dx: i64): i64
 contract atan2_degrees_q16
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -165,6 +176,7 @@ contract atan2_degrees_q16
 end
 
 // read_le16_u(ptr: *const u8, off: u64) -> u32
+// hydro: function read_le16_u(ptr: *const u8, off: u64): u32
 contract read_le16_u
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -174,6 +186,7 @@ contract read_le16_u
 end
 
 // read_le16_s(ptr: *const u8, off: u64) -> i32 (sign-extended to i64)
+// hydro: function read_le16_s(ptr: *const u8, off: u64): i32
 contract read_le16_s
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
@@ -183,10 +196,31 @@ contract read_le16_s
 end
 
 // read_le32_u(ptr: *const u8, off: u64) -> u32
+// hydro: function read_le32_u(ptr: *const u8, off: u64): u32
 contract read_le32_u
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.t0, abi.t1, flags
+    stack_max 0
+    stack_net 0
+end
+
+// shift_left_var_64(val: u64, shift: u64) -> u64 (val << (shift & 63))
+// hydro: function shift_left_var_64(val: u64, shift: u64): u64
+contract shift_left_var_64
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg3, flags
+    stack_max 0
+    stack_net 0
+end
+
+// shift_arith_right_var_64(val: i64, shift: u64) -> i64 (val >>> (shift & 63))
+// hydro: function shift_arith_right_var_64(val: i64, shift: u64): i64
+contract shift_arith_right_var_64
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg3, flags
     stack_max 0
     stack_net 0
 end
@@ -1025,6 +1059,38 @@ read_le32_u:
         t1 = mem8[t0 + 3]
         t1 <<= 24
         res |= t1
+        ret
+    end
+
+// shift_left_var_64(val: u64, shift: u64) -> u64 (val << (shift & 63))
+shift_left_var_64:
+    do
+        let val @ abi.arg0, sh @ abi.arg1
+        let res @ abi.ret0
+
+        if_arch aarch64
+            lsl @res, @val, @sh
+        elseif_arch x86_64
+            mov @res, @val
+            mov rcx, @sh
+            shl @res, cl
+        end
+        ret
+    end
+
+// shift_arith_right_var_64(val: i64, shift: u64) -> i64 (val >>> (shift & 63))
+shift_arith_right_var_64:
+    do
+        let val @ abi.arg0, sh @ abi.arg1
+        let res @ abi.ret0
+
+        if_arch aarch64
+            asr @res, @val, @sh
+        elseif_arch x86_64
+            mov @res, @val
+            mov rcx, @sh
+            sar @res, cl
+        end
         ret
     end
 
