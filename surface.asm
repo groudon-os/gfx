@@ -19,6 +19,12 @@ end
 BLIT_FLAG_PREMUL   = 1
 BLIT_FLAG_BILINEAR = 2
 
+BORDER_SIDE_TOP    = 1
+BORDER_SIDE_RIGHT  = 2
+BORDER_SIDE_BOTTOM = 4
+BORDER_SIDE_LEFT   = 8
+BORDER_SIDE_ALL    = 15
+
 // Rounded / bordered box specification (40 bytes, align 4)
 struct RoundedBoxSpec, layout=c
     x:               i32    // +0   box left coordinate
@@ -45,6 +51,41 @@ assert RoundedBoxSpec.fill_top        == 24
 assert RoundedBoxSpec.fill_bottom     == 28
 assert RoundedBoxSpec.border_color    == 32
 assert RoundedBoxSpec.highlight_color == 36
+
+// Extended per-corner rounded & multi-pixel bordered box specification (56 bytes, align 4)
+struct CornerBoxSpec, layout=c
+    x:                    i32    // +0   box left coordinate
+    y:                    i32    // +4   box top coordinate
+    width:                i32    // +8   box width in pixels
+    height:               i32    // +12  box height in pixels
+    radius_tl:            i32    // +16  top-left outer corner radius in pixels
+    radius_tr:            i32    // +20  top-right outer corner radius in pixels
+    radius_br:            i32    // +24  bottom-right outer corner radius in pixels
+    radius_bl:            i32    // +28  bottom-left outer corner radius in pixels
+    fill_top_argb:        u32    // +32  straight ARGB8888 top gradient stop
+    fill_bottom_argb:     u32    // +36  straight ARGB8888 bottom gradient stop
+    border_argb:          u32    // +40  straight ARGB8888 outer border color (0 = none)
+    border_width_px:      u32    // +44  outer border width in pixels (0 = no border)
+    border_sides_mask:    u32    // +48  bit0=top, bit1=right, bit2=bottom, bit3=left (0 or 0xF = all 4)
+    inner_highlight_argb: u32    // +52  straight ARGB8888 1px inner top highlight/shadow (0 = none)
+end
+
+assert CornerBoxSpec.SIZE                 == 56
+assert CornerBoxSpec.ALIGN                == 4
+assert CornerBoxSpec.x                    == 0
+assert CornerBoxSpec.y                    == 4
+assert CornerBoxSpec.width                == 8
+assert CornerBoxSpec.height               == 12
+assert CornerBoxSpec.radius_tl            == 16
+assert CornerBoxSpec.radius_tr            == 20
+assert CornerBoxSpec.radius_br            == 24
+assert CornerBoxSpec.radius_bl            == 28
+assert CornerBoxSpec.fill_top_argb        == 32
+assert CornerBoxSpec.fill_bottom_argb     == 36
+assert CornerBoxSpec.border_argb          == 40
+assert CornerBoxSpec.border_width_px      == 44
+assert CornerBoxSpec.border_sides_mask    == 48
+assert CornerBoxSpec.inner_highlight_argb == 52
 
 // Destination-anchored Retina / CSD blit specification (48 bytes, align 8)
 struct RetinaBlitSpec, layout=c
@@ -88,7 +129,16 @@ contract _corner_hits16
     stack_net 0
 end
 
-// Internal shared implementation for draw_rounded_box / draw_bordered_box
+// draw_bordered_box_ex(surf: *BlitSurface, spec: *CornerBoxSpec)
+contract draw_bordered_box_ex
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 336
+    stack_net 0
+end
+
+// Internal shared adapter for draw_rounded_box / draw_bordered_box -> draw_bordered_box_ex
 contract _draw_box_impl
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
@@ -227,10 +277,12 @@ _corner_hits16:
         ret
     end
 
-// _draw_box_impl(arg0=surf, arg1=spec, arg2=include_decor)
-_draw_box_impl:
+// draw_bordered_box_ex(surf: *BlitSurface, spec: *CornerBoxSpec)
+// 16x SSAA per-corner rounded box with vertical linear-light gradient, multi-pixel concentric
+// outer border with per-side mask, and optional 1px inner top specular/shadow highlight.
+draw_bordered_box_ex:
     do
-        let surf_in @ abi.arg0, spec_in @ abi.arg1, decor_in @ abi.arg2
+        let surf_in @ abi.arg0, spec_in @ abi.arg1
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let res @ abi.ret0, res1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
@@ -242,76 +294,122 @@ _draw_box_impl:
             ret
         end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(surf: u64, pixels: u64, stride: u64, bx: u64, by: u64, bw: u64, bh: u64, rad: u64, fill_top: u64, fill_bot: u64, border_c: u64, hi_c: u64, decor: u64, x0: u64, y0: u64, x1: u64, y1: u64, row_fill: u64, row_hi_pre: u64, row_is_opaque: u64, py: u64, rx: u64, ry: u64, dst_ptr: u64, out_h: u64, in_h: u64), align 16
-            let px @ abi.s0, x1_r @ abi.s1, rad_r @ abi.s2, bw_r @ abi.s3, bh_r @ abi.s4, cur_px @ abi.s5
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(pixels: u64, dst_ptr: u64, bx: i64, by: i64, stride: u32, x0: u32, x1: u32, y1: u32, py: u32, ry: u32, rx: u32, r_tl: u32, r_tr: u32, r_br: u32, r_bl: u32, fill_top: u32, fill_bot: u32, border_c: u32, mask: u32, hi_c: u32, hi_row: u32, row_fill: u32, row_hi_pre: u32, row_is_opaque: u32, out_h: u32, in_h: u32, c_sides: u32, has_border: u32), align 16
+            let px @ abi.s0, x1_r @ abi.s1, bw_r @ abi.s2, bh_r @ abi.s3, cur_px @ abi.s4, b_w @ abi.s5
 
             t0 = mem64[surf_in + blit.BlitSurface.pixels]
             if t0 == 0 then
                 goto .ret
             end
-            mem64[stack + frame.surf] = surf_in
             mem64[stack + frame.pixels] = t0
             t0:32 = mem32[surf_in + blit.BlitSurface.stride_px]
-            mem64[stack + frame.stride] = t0
-            mem64[stack + frame.decor] = decor_in
+            mem32[stack + frame.stride] = t0:32
 
-            // Load spec fields (sign-extend i32 dimensions/coords)
-            t0:32 = mem32[spec_in + RoundedBoxSpec.x]
+            // Load spec coordinates and dimensions (sign-extend i32)
+            t0:32 = mem32[spec_in + CornerBoxSpec.x]
             t0 <<= 32
             t0 >>>= 32
             mem64[stack + frame.bx] = t0
 
-            t0:32 = mem32[spec_in + RoundedBoxSpec.y]
+            t0:32 = mem32[spec_in + CornerBoxSpec.y]
             t0 <<= 32
             t0 >>>= 32
             mem64[stack + frame.by] = t0
 
-            bw_r:32 = mem32[spec_in + RoundedBoxSpec.width]
+            bw_r:32 = mem32[spec_in + CornerBoxSpec.width]
             bw_r <<= 32
             bw_r >>>= 32
             if bw_r <=s 0 then
                 goto .ret
             end
-            mem64[stack + frame.bw] = bw_r
 
-            bh_r:32 = mem32[spec_in + RoundedBoxSpec.height]
+            bh_r:32 = mem32[spec_in + CornerBoxSpec.height]
             bh_r <<= 32
             bh_r >>>= 32
             if bh_r <=s 0 then
                 goto .ret
             end
-            mem64[stack + frame.bh] = bh_r
 
-            rad_r:32 = mem32[spec_in + RoundedBoxSpec.radius_px]
-            rad_r <<= 32
-            rad_r >>>= 32
-            if rad_r <s 0 then
-                rad_r = 0
-            end
-            t0 := bw_r
-            if bh_r <s t0 then
-                t0 := bh_r
-            end
-            t0 >>= 1
-            if rad_r >s t0 then
-                rad_r := t0
-            end
-            mem64[stack + frame.rad] = rad_r
-
-            t0:32 = mem32[spec_in + RoundedBoxSpec.fill_top]
-            mem64[stack + frame.fill_top] = t0
-            t0:32 = mem32[spec_in + RoundedBoxSpec.fill_bottom]
-            mem64[stack + frame.fill_bot] = t0
-            if decor_in ~= 0 then
-                t0:32 = mem32[spec_in + RoundedBoxSpec.border_color]
-                mem64[stack + frame.border_c] = t0
-                t0:32 = mem32[spec_in + RoundedBoxSpec.highlight_color]
-                mem64[stack + frame.hi_c] = t0
-            else
+            // Load per-corner radii (clamp negatives to 0)
+            t0:32 = mem32[spec_in + CornerBoxSpec.radius_tl]
+            t0 <<= 32
+            t0 >>>= 32
+            if t0 <s 0 then
                 t0 = 0
-                mem64[stack + frame.border_c] = t0
-                mem64[stack + frame.hi_c] = t0
             end
+            mem32[stack + frame.r_tl] = t0:32
+
+            t0:32 = mem32[spec_in + CornerBoxSpec.radius_tr]
+            t0 <<= 32
+            t0 >>>= 32
+            if t0 <s 0 then
+                t0 = 0
+            end
+            mem32[stack + frame.r_tr] = t0:32
+
+            t0:32 = mem32[spec_in + CornerBoxSpec.radius_br]
+            t0 <<= 32
+            t0 >>>= 32
+            if t0 <s 0 then
+                t0 = 0
+            end
+            mem32[stack + frame.r_br] = t0:32
+
+            t0:32 = mem32[spec_in + CornerBoxSpec.radius_bl]
+            t0 <<= 32
+            t0 >>>= 32
+            if t0 <s 0 then
+                t0 = 0
+            end
+            mem32[stack + frame.r_bl] = t0:32
+
+            // Load colors, border width, and side mask BEFORE clamping (which calls divide_unsigned_64)
+            t0:32 = mem32[spec_in + CornerBoxSpec.fill_top_argb]
+            mem32[stack + frame.fill_top] = t0:32
+            t0:32 = mem32[spec_in + CornerBoxSpec.fill_bottom_argb]
+            mem32[stack + frame.fill_bot] = t0:32
+            t0:32 = mem32[spec_in + CornerBoxSpec.border_argb]
+            mem32[stack + frame.border_c] = t0:32
+
+            b_w:32 = mem32[spec_in + CornerBoxSpec.border_width_px]
+            t1 := bw_r
+            if bh_r >u t1 then
+                t1 := bh_r
+            end
+            if b_w >u t1 then
+                b_w := t1
+            end
+
+            t1 = 0
+            if t0 ~= 0 then
+                if b_w ~= 0 then
+                    t1 = 1
+                end
+            end
+            mem32[stack + frame.has_border] = t1:32
+
+            t0:32 = mem32[spec_in + CornerBoxSpec.border_sides_mask]
+            t0 &= BORDER_SIDE_ALL
+            if t0 == 0 then
+                t0 = BORDER_SIDE_ALL
+            end
+            mem32[stack + frame.mask] = t0:32
+
+            t1:32 = mem32[spec_in + CornerBoxSpec.inner_highlight_argb]
+            mem32[stack + frame.hi_c] = t1:32
+
+            // Inner top highlight row: immediately inside top border (b_w) if top border active, else 0
+            t0 &= BORDER_SIDE_TOP
+            if b_w ~= 0 then
+                if t0 ~= 0 then
+                    t1 := b_w
+                else
+                    t1 = 0
+                end
+            else
+                t1 = 0
+            end
+            mem32[stack + frame.hi_row] = t1:32
 
             // Intersect [bx, bx+bw) x [by, by+bh) with surf clip bounds clamped to [0..width/height]
             t0:32 = mem32[surf_in + blit.BlitSurface.clip_x0]
@@ -324,7 +422,7 @@ _draw_box_impl:
             if t1 >s t0 then
                 t0 := t1
             end
-            mem64[stack + frame.x0] = t0
+            mem32[stack + frame.x0] = t0:32
 
             t0:32 = mem32[surf_in + blit.BlitSurface.clip_x1]
             t0 <<= 32
@@ -339,9 +437,9 @@ _draw_box_impl:
                 t0 := t1
             end
             x1_r := t0
-            mem64[stack + frame.x1] = x1_r
+            mem32[stack + frame.x1] = x1_r:32
 
-            t0 = mem64[stack + frame.x0]
+            t0:32 = mem32[stack + frame.x0]
             if t0 >=s x1_r then
                 goto .ret
             end
@@ -356,7 +454,7 @@ _draw_box_impl:
             if t1 >s t0 then
                 t0 := t1
             end
-            mem64[stack + frame.y0] = t0
+            mem32[stack + frame.py] = t0:32
 
             t0:32 = mem32[surf_in + blit.BlitSurface.clip_y1]
             t0 <<= 32
@@ -370,28 +468,99 @@ _draw_box_impl:
             if t1 <s t0 then
                 t0 := t1
             end
-            mem64[stack + frame.y1] = t0
+            mem32[stack + frame.y1] = t0:32
 
-            t1 = mem64[stack + frame.y0]
+            t1:32 = mem32[stack + frame.py]
             if t1 >=s t0 then
                 goto .ret
             end
 
+            // Proportionally clamp adjacent corner radii so all 4 corner zones are strictly disjoint:
+            //   r_tl + r_tr <= bw, r_bl + r_br <= bw, r_tl + r_bl <= bh, r_tr + r_br <= bh
+            t0:32 = mem32[stack + frame.r_tl]
+            t1:32 = mem32[stack + frame.r_tr]
+            cur_px := t0
+            cur_px += t1
+            if cur_px >u bw_r then
+                a0 := t0
+                a0 *= bw_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_tl] = res:32
+                a0:32 = mem32[stack + frame.r_tr]
+                a0 *= bw_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_tr] = res:32
+            end
+
+            t0:32 = mem32[stack + frame.r_bl]
+            t1:32 = mem32[stack + frame.r_br]
+            cur_px := t0
+            cur_px += t1
+            if cur_px >u bw_r then
+                a0 := t0
+                a0 *= bw_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_bl] = res:32
+                a0:32 = mem32[stack + frame.r_br]
+                a0 *= bw_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_br] = res:32
+            end
+
+            t0:32 = mem32[stack + frame.r_tl]
+            t1:32 = mem32[stack + frame.r_bl]
+            cur_px := t0
+            cur_px += t1
+            if cur_px >u bh_r then
+                a0 := t0
+                a0 *= bh_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_tl] = res:32
+                a0:32 = mem32[stack + frame.r_bl]
+                a0 *= bh_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_bl] = res:32
+            end
+
+            t0:32 = mem32[stack + frame.r_tr]
+            t1:32 = mem32[stack + frame.r_br]
+            cur_px := t0
+            cur_px += t1
+            if cur_px >u bh_r then
+                a0 := t0
+                a0 *= bh_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_tr] = res:32
+                a0:32 = mem32[stack + frame.r_br]
+                a0 *= bh_r
+                a1 := cur_px
+                invoke math.divide_unsigned_64
+                mem32[stack + frame.r_br] = res:32
+            end
+
             // Scanline loop: py from y0 to y1 - 1
-            mem64[stack + frame.py] = t1
-            while t1 <s t0 do
-                // ry = py - by
+            t1:32 = mem32[stack + frame.py]
+            t0:32 = mem32[stack + frame.y1]
+            while t1 <u t0 do
+                // ry = py - by (guaranteed in [0, bh))
                 t0 = mem64[stack + frame.by]
                 t1 -= t0
-                mem64[stack + frame.ry] = t1
+                mem32[stack + frame.ry] = t1:32
 
                 // Compute vertical gradient color for this row once
-                a0 = mem64[stack + frame.fill_top]
-                a1 = mem64[stack + frame.fill_bot]
+                a0:32 = mem32[stack + frame.fill_top]
+                a1:32 = mem32[stack + frame.fill_bot]
                 if a0 == a1 then
-                    mem64[stack + frame.row_fill] = a0
-                elseif bh_r <=s 1 then
-                    mem64[stack + frame.row_fill] = a0
+                    mem32[stack + frame.row_fill] = a0:32
+                elseif bh_r <=u 1 then
+                    mem32[stack + frame.row_fill] = a0:32
                 else
                     // t_u16 = (ry * 65535 + ((bh - 1) >> 1)) / (bh - 1)
                     movi @a0, 65535
@@ -403,14 +572,14 @@ _draw_box_impl:
                     a0 += t0
                     invoke math.divide_unsigned_64
                     a2 := res
-                    a0 = mem64[stack + frame.fill_top]
-                    a1 = mem64[stack + frame.fill_bot]
+                    a0:32 = mem32[stack + frame.fill_top]
+                    a1:32 = mem32[stack + frame.fill_bot]
                     invoke color.lerp_linear_rgb
-                    mem64[stack + frame.row_fill] = res
+                    mem32[stack + frame.row_fill] = res:32
                 end
 
                 // Track whether row_fill is fully opaque (alpha == 0xFF)
-                t0 = mem64[stack + frame.row_fill]
+                t0:32 = mem32[stack + frame.row_fill]
                 t0 >>= 24
                 t0 &= 0xFF
                 if t0 == 255 then
@@ -418,152 +587,327 @@ _draw_box_impl:
                 else
                     t1 = 0
                 end
-                mem64[stack + frame.row_is_opaque] = t1
+                mem32[stack + frame.row_is_opaque] = t1:32
 
-                // Precompute blended highlight pixel if ry == 1 and opaque fill and highlight != 0
-                t0 = mem64[stack + frame.ry]
-                if t0 == 1 then
-                    t0 = mem64[stack + frame.hi_c]
+                // Precompute blended highlight pixel if ry == hi_row and opaque fill and highlight != 0
+                t0:32 = mem32[stack + frame.ry]
+                a0:32 = mem32[stack + frame.hi_row]
+                if t0 == a0 then
+                    t0:32 = mem32[stack + frame.hi_c]
                     if t0 ~= 0 then
                         if t1 ~= 0 then
-                            a0 = mem64[stack + frame.row_fill]
+                            a0:32 = mem32[stack + frame.row_fill]
                             a1 := t0
                             a2 = 255
                             invoke color.blend_linear_over
-                            mem64[stack + frame.row_hi_pre] = res
+                            mem32[stack + frame.row_hi_pre] = res:32
                         end
                     end
                 end
 
                 // Compute base pixel pointer for (x0, py)
-                t0 = mem64[stack + frame.py]
-                t1 = mem64[stack + frame.stride]
+                t0:32 = mem32[stack + frame.py]
+                t1:32 = mem32[stack + frame.stride]
                 t0 *= t1
-                px = mem64[stack + frame.x0]
+                px:32 = mem32[stack + frame.x0]
                 t0 += px
                 t0 <<= 2
                 t1 = mem64[stack + frame.pixels]
                 t1 += t0
                 mem64[stack + frame.dst_ptr] = t1
 
-                x1_r = mem64[stack + frame.x1]
-                while px <s x1_r do
-                    // rx = px - bx
+                x1_r:32 = mem32[stack + frame.x1]
+                while px <u x1_r do
+                    // rx = px - bx (guaranteed in [0, bw))
                     t0 = mem64[stack + frame.bx]
                     t1 := px
                     t1 -= t0
-                    mem64[stack + frame.rx] = t1
+                    mem32[stack + frame.rx] = t1:32
 
-                    // Determine if pixel is in one of the 4 r x r corner zones
-                    // Compute mirrored corner coords lx, ly; set out_h/in_h
-                    t0 = mem64[stack + frame.ry]
+                    // Classify pixel into one of the 4 disjoint per-corner zones (or interior/edge)
+                    // Sets: a2 = rad (>0 if corner), a0 = lx, a1 = ly, c_sides = adjacent side bits
+                    t0:32 = mem32[stack + frame.ry]
+                    a2 = 0
                     a0 = 0
                     a1 = 0
-                    // Check if ry < rad or ry >= bh - rad
-                    a2 = 0              // in_corner_y flag
-                    if rad_r >s 0 then
-                        if t0 <s rad_r then
-                            a2 = 1
-                            a1 := t0    // ly = ry
-                        else
-                            a3 := bh_r
-                            a3 -= rad_r
-                            if t0 >=s a3 then
-                                a2 = 1
-                                a1 := bh_r
-                                a1 -= 1
-                                a1 -= t0    // ly = bh - 1 - ry
+
+                    // Check TL: rx < r_tl && ry < r_tl
+                    a3:32 = mem32[stack + frame.r_tl]
+                    if a3 ~= 0 then
+                        if t1 <u a3 then
+                            if t0 <u a3 then
+                                a2 := a3
+                                a0 := t1
+                                a1 := t0
+                                a3 = BORDER_SIDE_TOP | BORDER_SIDE_LEFT
+                                mem32[stack + frame.c_sides] = a3:32
+                                goto .corner_done
                             end
                         end
                     end
 
-                    a3 = 0              // in_corner flag
-                    if a2 ~= 0 then
-                        // Also check rx < rad or rx >= bw - rad
-                        if t1 <s rad_r then
-                            a3 = 1
-                            a0 := t1    // lx = rx
-                        else
-                            a2 := bw_r
-                            a2 -= rad_r
-                            if t1 >=s a2 then
-                                a3 = 1
+                    // Check TR: rx >= bw - r_tr && ry < r_tr
+                    a3:32 = mem32[stack + frame.r_tr]
+                    if a3 ~= 0 then
+                        if t0 <u a3 then
+                            cur_px := bw_r
+                            cur_px -= a3
+                            if t1 >=u cur_px then
+                                a2 := a3
                                 a0 := bw_r
                                 a0 -= 1
-                                a0 -= t1    // lx = bw - 1 - rx
+                                a0 -= t1
+                                a1 := t0
+                                a3 = BORDER_SIDE_TOP | BORDER_SIDE_RIGHT
+                                mem32[stack + frame.c_sides] = a3:32
+                                goto .corner_done
                             end
                         end
                     end
 
+                    // Check BL: rx < r_bl && ry >= bh - r_bl
+                    a3:32 = mem32[stack + frame.r_bl]
                     if a3 ~= 0 then
-                        // Corner pixel: compute 16x concentric SDF hits
-                        a2 := rad_r
-                        a3 := rad_r
-                        a3 -= 1
-                        t0 = mem64[stack + frame.decor]
-                        if t0 == 0 then
-                            a3 = 0
+                        if t1 <u a3 then
+                            cur_px := bh_r
+                            cur_px -= a3
+                            if t0 >=u cur_px then
+                                a2 := a3
+                                a0 := t1
+                                a1 := bh_r
+                                a1 -= 1
+                                a1 -= t0
+                                a3 = BORDER_SIDE_BOTTOM | BORDER_SIDE_LEFT
+                                mem32[stack + frame.c_sides] = a3:32
+                                goto .corner_done
+                            end
                         end
-                        invoke _corner_hits16
-                        mem64[stack + frame.out_h] = res
-                        mem64[stack + frame.in_h] = res1
-                    else
-                        // Non-corner pixel: outer_hits = 16; inner_hits = 0 on outer 1px edge else 16
-                        t0 = 16
-                        mem64[stack + frame.out_h] = t0
-                        a0 = mem64[stack + frame.decor]
-                        if a0 == 0 then
-                            mem64[stack + frame.in_h] = t0
+                    end
+
+                    // Check BR: rx >= bw - r_br && ry >= bh - r_br
+                    a3:32 = mem32[stack + frame.r_br]
+                    if a3 ~= 0 then
+                        cur_px := bw_r
+                        cur_px -= a3
+                        if t1 >=u cur_px then
+                            cur_px := bh_r
+                            cur_px -= a3
+                            if t0 >=u cur_px then
+                                a2 := a3
+                                a0 := bw_r
+                                a0 -= 1
+                                a0 -= t1
+                                a1 := bh_r
+                                a1 -= 1
+                                a1 -= t0
+                                a3 = BORDER_SIDE_BOTTOM | BORDER_SIDE_RIGHT
+                                mem32[stack + frame.c_sides] = a3:32
+                            end
+                        end
+                    end
+
+                .corner_done:
+                    if a2 ~= 0 then
+                        // Corner pixel: (a0=lx, a1=ly, a2=rad)
+                        if b_w == 0 then
+                            a3 = 0
+                            invoke _corner_hits16
+                            mem32[stack + frame.out_h] = res:32
+                            mem32[stack + frame.in_h] = res:32
                         else
-                            // Check if rx == 0 || rx == bw - 1 || ry == 0 || ry == bh - 1
+                            t0:32 = mem32[stack + frame.mask]
+                            t1:32 = mem32[stack + frame.c_sides]
+                            cur_px := t0
+                            cur_px &= t1
+                            if cur_px == t1 then
+                                // Both adjacent sides enabled -> concentric inner circle of radius max(0, rad - b_w)
+                                a3 := a2
+                                a3 -= b_w
+                                if a3 <s 0 then
+                                    a3 = 0
+                                end
+                                invoke _corner_hits16
+                                mem32[stack + frame.out_h] = res:32
+                                mem32[stack + frame.in_h] = res1:32
+                            elseif cur_px == 0 then
+                                // Neither adjacent side enabled
+                                a3 = 0
+                                invoke _corner_hits16
+                                mem32[stack + frame.out_h] = res:32
+                                mem32[stack + frame.in_h] = res:32
+                            else
+                                // Only one adjacent side enabled: outer AA arc clipped by single straight edge inset
+                                // Save lx/ly check in cur_px (1 = inside border strip, 0 = interior) before call
+                                t0 := cur_px
+                                t1 = BORDER_SIDE_TOP | BORDER_SIDE_BOTTOM
+                                t0 &= t1
+                                if t0 ~= 0 then
+                                    // Horizontal side enabled -> border when ly < b_w
+                                    if a1 <u b_w then
+                                        cur_px = 1
+                                    else
+                                        cur_px = 0
+                                    end
+                                else
+                                    // Vertical side enabled -> border when lx < b_w
+                                    if a0 <u b_w then
+                                        cur_px = 1
+                                    else
+                                        cur_px = 0
+                                    end
+                                end
+                                a3 = 0
+                                invoke _corner_hits16
+                                mem32[stack + frame.out_h] = res:32
+                                if cur_px ~= 0 then
+                                    t0 = 0
+                                    mem32[stack + frame.in_h] = t0:32
+                                else
+                                    mem32[stack + frame.in_h] = res:32
+                                end
+                            end
+
+                            // Tiny-box safety: if an enabled OPPOSITE side overlaps this corner pixel, mark border
+                            t0:32 = mem32[stack + frame.has_border]
+                            if t0 ~= 0 then
+                                t0:32 = mem32[stack + frame.in_h]
+                                if t0 ~= 0 then
+                                    t0:32 = mem32[stack + frame.mask]
+                                    t1:32 = mem32[stack + frame.c_sides]
+                                    t1 ~= BORDER_SIDE_ALL
+                                    t0 &= t1            // opp_mask = mask & ~c_sides
+                                    if t0 ~= 0 then
+                                        a1 = 0
+                                        t1 := t0
+                                        t1 &= BORDER_SIDE_TOP
+                                        if t1 ~= 0 then
+                                            a0:32 = mem32[stack + frame.ry]
+                                            if a0 <u b_w then
+                                                a1 = 1
+                                            end
+                                        end
+                                        t1 := t0
+                                        t1 &= BORDER_SIDE_BOTTOM
+                                        if t1 ~= 0 then
+                                            a0:32 = mem32[stack + frame.ry]
+                                            a2 := bh_r
+                                            a2 -= b_w
+                                            if a0 >=s a2 then
+                                                a1 = 1
+                                            end
+                                        end
+                                        t1 := t0
+                                        t1 &= BORDER_SIDE_LEFT
+                                        if t1 ~= 0 then
+                                            a0:32 = mem32[stack + frame.rx]
+                                            if a0 <u b_w then
+                                                a1 = 1
+                                            end
+                                        end
+                                        t1 := t0
+                                        t1 &= BORDER_SIDE_RIGHT
+                                        if t1 ~= 0 then
+                                            a0:32 = mem32[stack + frame.rx]
+                                            a2 := bw_r
+                                            a2 -= b_w
+                                            if a0 >=s a2 then
+                                                a1 = 1
+                                            end
+                                        end
+                                        if a1 ~= 0 then
+                                            t0 = 0
+                                            mem32[stack + frame.in_h] = t0:32
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        // Non-corner pixel: outer_hits = 16; inner_hits = 0 on any enabled border edge else 16
+                        t0 = 16
+                        mem32[stack + frame.out_h] = t0:32
+                        if b_w == 0 then
+                            mem32[stack + frame.in_h] = t0:32
+                        else
                             a1 = 0
-                            t1 = mem64[stack + frame.rx]
-                            if t1 == 0 then
-                                a1 = 1
+                            a0:32 = mem32[stack + frame.mask]
+                            t1:32 = mem32[stack + frame.rx]
+
+                            a2 := a0
+                            a2 &= BORDER_SIDE_LEFT
+                            if a2 ~= 0 then
+                                if t1 <u b_w then
+                                    a1 = 1
+                                end
                             end
-                            t0 := bw_r
-                            t0 -= 1
-                            if t1 == t0 then
-                                a1 = 1
+
+                            a2 := a0
+                            a2 &= BORDER_SIDE_RIGHT
+                            if a2 ~= 0 then
+                                t0 := bw_r
+                                t0 -= b_w
+                                if t1 >=s t0 then
+                                    a1 = 1
+                                end
                             end
-                            t1 = mem64[stack + frame.ry]
-                            if t1 == 0 then
-                                a1 = 1
+
+                            t1:32 = mem32[stack + frame.ry]
+                            a2 := a0
+                            a2 &= BORDER_SIDE_TOP
+                            if a2 ~= 0 then
+                                if t1 <u b_w then
+                                    a1 = 1
+                                end
                             end
-                            t0 := bh_r
-                            t0 -= 1
-                            if t1 == t0 then
-                                a1 = 1
+
+                            a2 := a0
+                            a2 &= BORDER_SIDE_BOTTOM
+                            if a2 ~= 0 then
+                                t0 := bh_r
+                                t0 -= b_w
+                                if t1 >=s t0 then
+                                    a1 = 1
+                                end
                             end
+
                             if a1 ~= 0 then
                                 t0 = 0
-                                mem64[stack + frame.in_h] = t0
+                                mem32[stack + frame.in_h] = t0:32
                             else
                                 t0 = 16
-                                mem64[stack + frame.in_h] = t0
+                                mem32[stack + frame.in_h] = t0:32
                             end
                         end
                     end
 
                     // Composite this pixel based on out_h and in_h
-                    t0 = mem64[stack + frame.out_h]
+                    t0:32 = mem32[stack + frame.out_h]
                     if t0 ~= 0 then
-                        t1 = mem64[stack + frame.in_h]
-                        // Fast path: full interior (out_h == 16 && in_h == 16) and opaque row_fill
+                        t1:32 = mem32[stack + frame.in_h]
+                        // Fast path: full interior (out_h == 16 && (in_h == 16 || !has_border)) and opaque row_fill
                         if t0 == 16 then
+                            a0:32 = mem32[stack + frame.has_border]
                             if t1 == 16 then
-                                a0 = mem64[stack + frame.row_is_opaque]
+                                a0 = 0
+                            end
+                            if a0 == 0 then
+                                a0:32 = mem32[stack + frame.row_is_opaque]
                                 if a0 ~= 0 then
-                                    a1 = mem64[stack + frame.ry]
-                                    if a1 == 1 then
-                                        a2 = mem64[stack + frame.hi_c]
+                                    a1:32 = mem32[stack + frame.ry]
+                                    a2:32 = mem32[stack + frame.hi_row]
+                                    if a1 == a2 then
+                                        a2:32 = mem32[stack + frame.hi_c]
                                         if a2 ~= 0 then
-                                            a0 = mem64[stack + frame.row_hi_pre]
+                                            if t1 == 16 then
+                                                a0:32 = mem32[stack + frame.row_hi_pre]
+                                            else
+                                                a0:32 = mem32[stack + frame.row_fill]
+                                            end
                                         else
-                                            a0 = mem64[stack + frame.row_fill]
+                                            a0:32 = mem32[stack + frame.row_fill]
                                         end
                                     else
-                                        a0 = mem64[stack + frame.row_fill]
+                                        a0:32 = mem32[stack + frame.row_fill]
                                     end
                                     t1 = mem64[stack + frame.dst_ptr]
                                     mem32[t1] = a0:32
@@ -578,23 +922,24 @@ _draw_box_impl:
                         cur_px:32 = mem32[t1]
 
                         // 2. Fill with outer_cov = (out_h * 255 + 8) >> 4
-                        t0 = mem64[stack + frame.out_h]
+                        t0:32 = mem32[stack + frame.out_h]
                         a2 := t0
                         a2 <<= 8
                         a2 -= t0
                         a2 += 8
                         a2 >>= 4
                         a0 := cur_px
-                        a1 = mem64[stack + frame.row_fill]
+                        a1:32 = mem32[stack + frame.row_fill]
                         invoke color.blend_linear_over
                         cur_px := res
 
-                        // 3. Optional 1px inner top highlight on ry == 1 with inner_cov
-                        t0 = mem64[stack + frame.ry]
-                        if t0 == 1 then
-                            a1 = mem64[stack + frame.hi_c]
+                        // 3. Optional 1px inner top highlight on ry == hi_row with inner_cov
+                        t0:32 = mem32[stack + frame.ry]
+                        t1:32 = mem32[stack + frame.hi_row]
+                        if t0 == t1 then
+                            a1:32 = mem32[stack + frame.hi_c]
                             if a1 ~= 0 then
-                                t0 = mem64[stack + frame.in_h]
+                                t0:32 = mem32[stack + frame.in_h]
                                 if t0 ~= 0 then
                                     a2 := t0
                                     a2 <<= 8
@@ -608,11 +953,12 @@ _draw_box_impl:
                             end
                         end
 
-                        // 4. Optional 1px outer border with border_hits = out_h - in_h
-                        a1 = mem64[stack + frame.border_c]
-                        if a1 ~= 0 then
-                            t0 = mem64[stack + frame.out_h]
-                            t1 = mem64[stack + frame.in_h]
+                        // 4. Optional outer border with border_hits = out_h - in_h
+                        t0:32 = mem32[stack + frame.has_border]
+                        if t0 ~= 0 then
+                            a1:32 = mem32[stack + frame.border_c]
+                            t0:32 = mem32[stack + frame.out_h]
+                            t1:32 = mem32[stack + frame.in_h]
                             if t0 >u t1 then
                                 t0 -= t1
                                 a2 := t0
@@ -637,12 +983,73 @@ _draw_box_impl:
                     px += 1
                 end
 
-                t1 = mem64[stack + frame.py]
+                t1:32 = mem32[stack + frame.py]
                 t1 += 1
-                mem64[stack + frame.py] = t1
-                t0 = mem64[stack + frame.y1]
+                mem32[stack + frame.py] = t1:32
+                t0:32 = mem32[stack + frame.y1]
             end
         .ret:
+        end
+        ret
+    end
+
+// _draw_box_impl(arg0=surf, arg1=spec, arg2=include_decor)
+// Backward-compatible adapter mapping RoundedBoxSpec -> CornerBoxSpec with zero duplication.
+_draw_box_impl:
+    do
+        let surf_in @ abi.arg0, spec_in @ abi.arg1, decor_in @ abi.arg2
+        let a1 @ abi.arg1
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if surf_in == 0 then
+            ret
+        end
+        if spec_in == 0 then
+            ret
+        end
+
+        frame save abi.lr, locals(ex: u8[CornerBoxSpec.SIZE]), align 16
+            addr_stack @t1, frame.ex
+
+            t0:32 = mem32[spec_in + RoundedBoxSpec.x]
+            mem32[t1 + CornerBoxSpec.x] = t0:32
+            t0:32 = mem32[spec_in + RoundedBoxSpec.y]
+            mem32[t1 + CornerBoxSpec.y] = t0:32
+            t0:32 = mem32[spec_in + RoundedBoxSpec.width]
+            mem32[t1 + CornerBoxSpec.width] = t0:32
+            t0:32 = mem32[spec_in + RoundedBoxSpec.height]
+            mem32[t1 + CornerBoxSpec.height] = t0:32
+
+            t0:32 = mem32[spec_in + RoundedBoxSpec.radius_px]
+            mem32[t1 + CornerBoxSpec.radius_tl] = t0:32
+            mem32[t1 + CornerBoxSpec.radius_tr] = t0:32
+            mem32[t1 + CornerBoxSpec.radius_br] = t0:32
+            mem32[t1 + CornerBoxSpec.radius_bl] = t0:32
+
+            t0:32 = mem32[spec_in + RoundedBoxSpec.fill_top]
+            mem32[t1 + CornerBoxSpec.fill_top_argb] = t0:32
+            t0:32 = mem32[spec_in + RoundedBoxSpec.fill_bottom]
+            mem32[t1 + CornerBoxSpec.fill_bottom_argb] = t0:32
+
+            if decor_in ~= 0 then
+                t0:32 = mem32[spec_in + RoundedBoxSpec.border_color]
+                mem32[t1 + CornerBoxSpec.border_argb] = t0:32
+                t0 = 1
+                mem32[t1 + CornerBoxSpec.border_width_px] = t0:32
+                t0 = BORDER_SIDE_ALL
+                mem32[t1 + CornerBoxSpec.border_sides_mask] = t0:32
+                t0:32 = mem32[spec_in + RoundedBoxSpec.highlight_color]
+                mem32[t1 + CornerBoxSpec.inner_highlight_argb] = t0:32
+            else
+                t0 = 0
+                mem32[t1 + CornerBoxSpec.border_argb] = t0:32
+                mem32[t1 + CornerBoxSpec.border_width_px] = t0:32
+                mem32[t1 + CornerBoxSpec.border_sides_mask] = t0:32
+                mem32[t1 + CornerBoxSpec.inner_highlight_argb] = t0:32
+            end
+
+            a1 := t1
+            invoke draw_bordered_box_ex
         end
         ret
     end

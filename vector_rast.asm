@@ -1233,19 +1233,34 @@ mat_invert:
                 t0 := a0
             end
 
+            if t0 == 0 then
+                goto .fail
+            end
+
+            // Signed shift count sc:
+            //   sc > 0: shift linear terms RIGHT by sc to avoid i64 overflow (max > 2^28)
+            //   sc < 0: shift linear terms LEFT by -sc to avoid Q16 det underflow (max < 2^16)
             sc = 0
             movi @t1, 0x10000000                // 2^28
-            while t0 >u t1 do
-                t0 >>= 1
-                sc += 1
+            if t0 >u t1 then
+                while t0 >u t1 do
+                    t0 >>= 1
+                    sc += 1
+                end
+            else
+                movi @t1, math.FIXED_ONE        // 2^16 (1.0 in Q16)
+                while t0 <u t1 do
+                    t0 <<= 1
+                    sc -= 1
+                end
             end
             mem64[stack + frame.shift] = sc
 
-            // Compute det_q16 = ((a>>sc)*(d>>sc) - (b>>sc)*(c>>sc)) in Q16?
-            // Actually use fixed_mul_q16 on (a>>sc) etc., keeping full Q16!
+            // Compute scaled determinant in Q16:
+            //   det = (a_s * d_s - b_s * c_s) = det_true * 2^(-2*sc)
             a0 = mem64[m + Matrix2D.a]
             a1 = mem64[m + Matrix2D.d]
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                     asr @a1, @a1, @sc
@@ -1253,6 +1268,17 @@ mat_invert:
                     mov rcx, @sc
                     sar @a0, cl
                     sar @a1, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                    lsl @a1, @a1, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
+                    shl @a1, cl
                 end
             end
             invoke math.fixed_mul_q16
@@ -1263,7 +1289,7 @@ mat_invert:
 
             a0 = mem64[m + Matrix2D.b]
             a1 = mem64[m + Matrix2D.c]
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                     asr @a1, @a1, @sc
@@ -1271,6 +1297,17 @@ mat_invert:
                     mov rcx, @sc
                     sar @a0, cl
                     sar @a1, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                    lsl @a1, @a1, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
+                    shl @a1, cl
                 end
             end
             invoke math.fixed_mul_q16
@@ -1282,16 +1319,26 @@ mat_invert:
                 goto .fail
             end
 
-            // ia = (d >> sc) / det, ib = -(b >> sc) / det, ic = -(c >> sc) / det, id = (a >> sc) / det
-            // Wait: because det was scaled by 2^(-2*sc), dividing (d>>sc) by det gives 2^(+sc) * true_inv,
-            // so we shift the result RIGHT by sc!
+            // Because det_s = det * 2^(-2*sc) and adj_s = adj * 2^(-sc),
+            // dividing adj_s by det_s yields 2^(+sc) * true_inv:
+            //   sc > 0 -> shift result RIGHT by sc
+            //   sc < 0 -> overflow-check & shift result LEFT by -sc
             a0 = mem64[m + Matrix2D.d]
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @a0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
                 end
             end
             a1 := det
@@ -1299,24 +1346,56 @@ mat_invert:
             if r1 ~= 0 then
                 goto .fail
             end
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @r0, @r0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @r0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                a0 := r0
+                if a0 <s 0 then
+                    a0 = -a0
+                end
+                movi @t0, math.FIXED_MAX
+                if_arch aarch64
+                    lsr @t0, @t0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shr @t0, cl
+                end
+                if a0 >u t0 then
+                    goto .fail
+                end
+                if_arch aarch64
+                    lsl @r0, @r0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @r0, cl
                 end
             end
             mem64[stack + frame.ia] = r0
 
             a0 = mem64[m + Matrix2D.b]
             a0 = -a0
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @a0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
                 end
             end
             a1 := det
@@ -1324,24 +1403,56 @@ mat_invert:
             if r1 ~= 0 then
                 goto .fail
             end
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @r0, @r0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @r0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                a0 := r0
+                if a0 <s 0 then
+                    a0 = -a0
+                end
+                movi @t0, math.FIXED_MAX
+                if_arch aarch64
+                    lsr @t0, @t0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shr @t0, cl
+                end
+                if a0 >u t0 then
+                    goto .fail
+                end
+                if_arch aarch64
+                    lsl @r0, @r0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @r0, cl
                 end
             end
             mem64[stack + frame.ib] = r0
 
             a0 = mem64[m + Matrix2D.c]
             a0 = -a0
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @a0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
                 end
             end
             a1 := det
@@ -1349,23 +1460,55 @@ mat_invert:
             if r1 ~= 0 then
                 goto .fail
             end
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @r0, @r0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @r0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                a0 := r0
+                if a0 <s 0 then
+                    a0 = -a0
+                end
+                movi @t0, math.FIXED_MAX
+                if_arch aarch64
+                    lsr @t0, @t0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shr @t0, cl
+                end
+                if a0 >u t0 then
+                    goto .fail
+                end
+                if_arch aarch64
+                    lsl @r0, @r0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @r0, cl
                 end
             end
             mem64[stack + frame.ic] = r0
 
             a0 = mem64[m + Matrix2D.a]
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @a0, @a0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @a0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                if_arch aarch64
+                    lsl @a0, @a0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @a0, cl
                 end
             end
             a1 := det
@@ -1373,12 +1516,35 @@ mat_invert:
             if r1 ~= 0 then
                 goto .fail
             end
-            if sc ~= 0 then
+            if sc >s 0 then
                 if_arch aarch64
                     asr @r0, @r0, @sc
                 elseif_arch x86_64
                     mov rcx, @sc
                     sar @r0, cl
+                end
+            elseif sc <s 0 then
+                t1 := sc
+                t1 = -t1
+                a0 := r0
+                if a0 <s 0 then
+                    a0 = -a0
+                end
+                movi @t0, math.FIXED_MAX
+                if_arch aarch64
+                    lsr @t0, @t0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shr @t0, cl
+                end
+                if a0 >u t0 then
+                    goto .fail
+                end
+                if_arch aarch64
+                    lsl @r0, @r0, @t1
+                elseif_arch x86_64
+                    mov rcx, @t1
+                    shl @r0, cl
                 end
             end
             mem64[stack + frame.id] = r0
@@ -2566,7 +2732,7 @@ flatten_cubic:
         let t0 @ abi.t0, t1 @ abi.t1
 
         // Iterative stack: 12 entries * 72 bytes (x0,y0,x1,y1,x2,y2,x3,y3,dep) = 864 B
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(stk: u8[864], tol16: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, dep: u64, m12: i64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(stk: u8[864], tol4: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, dep: u64, m12: i64), align 16
             let ctx @ abi.s0, sp_idx @ abi.s1, base @ abi.s2, ent @ abi.s3, val0 @ abi.s4, val1 @ abi.s5
             ctx := ctx_in
 
@@ -2580,10 +2746,10 @@ flatten_cubic:
             t1 = mem64[ctx + RenderCtx.pts_ptr]
             t1 += t0
 
-            // tol16 = tol_local_q16 * 16 (since cubic max deviation <= max(d1, d2) / 16)
+            // tol4 = tol_local_q16 * 4 (since cubic max deviation <= max(d1, d2) / 4)
             t0 = mem64[ctx + RenderCtx.tol_local_q16]
-            t0 <<= 4
-            mem64[stack + frame.tol16] = t0
+            t0 <<= 2
+            mem64[stack + frame.tol4] = t0
 
             addr_stack @base, frame.stk
             t0 = mem64[t1 + VecPoint.x]
@@ -2701,7 +2867,7 @@ flatten_cubic:
                     val0 := val1
                 end
 
-                t1 = mem64[stack + frame.tol16]
+                t1 = mem64[stack + frame.tol4]
                 if val0 <=u t1 then
                     goto .emit_c
                 end
@@ -2814,7 +2980,7 @@ flatten_arc:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(x1: i64, y1: i64, x2: i64, y2: i64, rx: i64, ry: i64, cphi: i64, sphi: i64, x1p: i64, y1p: i64, cxp: i64, cyp: i64, cx: i64, cy: i64, th1: i64, dth: i64, steps: u64, large: u64, sweep: u64, scale_n: i64, nrx: i64, nry: i64, nx1: i64, ny1: i64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(x1: i64, y1: i64, x2: i64, y2: i64, rx: i64, ry: i64, cphi: i64, sphi: i64, x1p: i64, y1p: i64, cxp: i64, cyp: i64, cx: i64, cy: i64, th1: i64, dth: i64, steps: u64, large: u64, sweep: u64, u2: u64, v2: u64, oml: u64, sum_s: u64, u_s: u64), align 16
             let ctx @ abi.s0, k @ abi.s1, ca @ abi.s2, sa @ abi.s3, px @ abi.s4, py @ abi.s5
             ctx := ctx_in
 
@@ -2908,175 +3074,281 @@ flatten_arc:
             sa += r0
             mem64[stack + frame.y1p] = sa
 
-            // Normalize (rx, ry, x1p, y1p) by max abs into [-1, +1] Q16 so squares never overflow!
+            // High-precision SVG F.6.5/F.6.6 center parameterization in pure 64-bit integer math:
+            //   u = |x1p| / rx, v = |y1p| / ry, lam = u^2 + v^2.
+            //   When |x1p| < rx and |y1p| < ry, compute u, v in Q30 so sum_q60 = u^2 + v^2 fits
+            //   in u64 with 60 fractional bits — eliminating lam==0 micro-arc explosions and
+            //   small-lam bulging completely!
+            px := ca
+            if px <s 0 then
+                px = -px
+            end
+            py := sa
+            if py <s 0 then
+                py = -py
+            end
+            if px == 0 then
+                if py == 0 then
+                    goto .line_fallback
+                end
+            end
+
             t0 = mem64[stack + frame.rx]
             t1 = mem64[stack + frame.ry]
-            if t1 >u t0 then
-                t0 := t1
+            if px >=u t0 then
+                goto .scale_up_large
             end
-            t1 := ca
-            if t1 <s 0 then
-                t1 = -t1
+            if py >=u t1 then
+                goto .scale_up_large
             end
-            if t1 >u t0 then
-                t0 := t1
-            end
-            t1 := sa
-            if t1 <s 0 then
-                t1 = -t1
-            end
-            if t1 >u t0 then
-                t0 := t1
-            end
-            if t0 == 0 then
-                goto .line_fallback
-            end
-            mem64[stack + frame.scale_n] = t0
 
-            a0 = mem64[stack + frame.rx]
+            // Both |x1p| < rx and |y1p| < ry -> u_q30, v_q30 in [0, 2^30 - 1]
+            a0 := px
             a1 := t0
-            invoke math.fixed_div_q16
-            mem64[stack + frame.nrx] = r0
+            movi @t0, 0x1FFFFFFFF
+            while a1 >u t0 do
+                a0 >>= 1
+                a1 >>= 1
+            end
+            a0 <<= 30
+            invoke math.divide_unsigned_64
+            ca := r0                            // u_q30
 
-            a0 = mem64[stack + frame.ry]
-            a1 = mem64[stack + frame.scale_n]
-            invoke math.fixed_div_q16
-            mem64[stack + frame.nry] = r0
+            a0 := py
+            a1 = mem64[stack + frame.ry]
+            movi @t0, 0x1FFFFFFFF
+            while a1 >u t0 do
+                a0 >>= 1
+                a1 >>= 1
+            end
+            a0 <<= 30
+            invoke math.divide_unsigned_64
+            sa := r0                            // v_q30
 
-            a0 = mem64[stack + frame.x1p]
-            a1 = mem64[stack + frame.scale_n]
-            invoke math.fixed_div_q16
-            mem64[stack + frame.nx1] = r0
+            ca *= ca                            // u^2 in Q60 (< 2^60)
+            mem64[stack + frame.u2] = ca
+            sa *= sa                            // v^2 in Q60 (< 2^60)
+            mem64[stack + frame.v2] = sa
+            px := ca
+            px += sa                            // lam_q60 in [0, 2^61 - 1]
 
-            a0 = mem64[stack + frame.y1p]
-            a1 = mem64[stack + frame.scale_n]
-            invoke math.fixed_div_q16
-            mem64[stack + frame.ny1] = r0
-
-            // Ensure radii are large enough: lam = (nx1/nrx)^2 + (ny1/nry)^2 (in Q16)
-            // Guard tiny normalized radii
-            t0 = mem64[stack + frame.nrx]
-            t1 = mem64[stack + frame.nry]
-            if t0 == 0 then
+            // Truly sub-2^-30 micro-chord -> straight chord fallback (never cxp=cyp=0 semicircle!)
+            if px == 0 then
                 goto .line_fallback
             end
-            if t1 == 0 then
-                goto .line_fallback
+
+            movi @t0, 0x1000000000000000        // 1.0 in Q60
+            if px >=u t0 then
+                if px >u t0 then
+                    // Scale rx, ry up by sqrt(lam) in Q16 = isqrt_64(lam_q60 >> 28)
+                    a0 := px
+                    a0 >>= 28
+                    invoke math.isqrt_64        // s_q16 in [65536, 92682]
+                    ca := r0
+
+                    a0 = mem64[stack + frame.rx]
+                    a1 := ca
+                    invoke math.fixed_mul_q16
+                    if r1 ~= 0 then
+                        goto .line_fallback
+                    end
+                    mem64[stack + frame.rx] = r0
+
+                    a0 = mem64[stack + frame.ry]
+                    a1 := ca
+                    invoke math.fixed_mul_q16
+                    if r1 ~= 0 then
+                        goto .line_fallback
+                    end
+                    mem64[stack + frame.ry] = r0
+                end
+                t0 = 0
+                mem64[stack + frame.cxp] = t0
+                mem64[stack + frame.cyp] = t0
+                goto .have_center
             end
 
-            a0 = mem64[stack + frame.nx1]
-            a1 := t0
+            // 0 < lam < 1: compute exact dimensionless center factors in Q31:
+            //   |cxp| = rx * sqrt((1 - lam) * (v^2 / lam))
+            //   |cyp| = ry * sqrt((1 - lam) * (u^2 / lam))
+            // Both factors lie in [0, 1] ALWAYS — immune to tiny-lam overflow and rx/ry ratio underflow!
+            t0 -= px                            // 1 - lam in Q60 (> 0)
+            t0 >>= 29                           // oml_q31 in [0, 2^31]
+            mem64[stack + frame.oml] = t0
+
+            // Shift (lam, u^2, v^2) right together only if lam >= 2^32 so (v_s << 31) fits in u64
+            ca = mem64[stack + frame.u2]
+            sa = mem64[stack + frame.v2]
+            movi @t1, 0x100000000
+            while px >=u t1 do
+                px >>= 1
+                ca >>= 1
+                sa >>= 1
+            end
+            mem64[stack + frame.sum_s] = px
+            mem64[stack + frame.u_s] = ca
+
+            t0 = mem64[stack + frame.large]
+            t1 = mem64[stack + frame.sweep]
+            if t0 == t1 then
+                k = -1
+            else
+                k = 1
+            end
+
+            // cxp = k * sign(y1p) * rx * sqrt(oml_q31 * ((v_s << 31) / sum_s)) / 2^31
+            if sa == 0 then
+                t0 = 0
+                mem64[stack + frame.cxp] = t0
+            else
+                a0 := sa
+                a0 <<= 31
+                a1 = mem64[stack + frame.sum_s]
+                invoke math.divide_unsigned_64  // vr_q31 in [0, 2^31]
+                t0 = mem64[stack + frame.oml]
+                a0 := r0
+                a0 *= t0                        // prod_q62 in [0, 2^62]
+                invoke math.isqrt_64            // factor_x_q31 in [0, 2^31]
+                ca := r0
+                t0 = mem64[stack + frame.rx]
+                movi @t1, 0x100000000
+                if t0 <u t1 then
+                    t0 *= ca
+                    movi @t1, 0x40000000        // +2^30 rounding
+                    t0 += t1
+                    t0 >>= 31
+                    r0 := t0
+                else
+                    a0 := t0
+                    a1 := ca
+                    movi @t1, 16384
+                    a1 += t1
+                    a1 >>= 15
+                    invoke math.fixed_mul_q16
+                    if r1 ~= 0 then
+                        goto .line_fallback
+                    end
+                end
+                t0 = mem64[stack + frame.y1p]
+                if t0 <s 0 then
+                    r0 = -r0
+                end
+                if k <s 0 then
+                    r0 = -r0
+                end
+                mem64[stack + frame.cxp] = r0
+            end
+
+            // cyp = -k * sign(x1p) * ry * sqrt(oml_q31 * ((u_s << 31) / sum_s)) / 2^31
+            ca = mem64[stack + frame.u_s]
+            if ca == 0 then
+                t0 = 0
+                mem64[stack + frame.cyp] = t0
+            else
+                a0 := ca
+                a0 <<= 31
+                a1 = mem64[stack + frame.sum_s]
+                invoke math.divide_unsigned_64  // ur_q31 in [0, 2^31]
+                t0 = mem64[stack + frame.oml]
+                a0 := r0
+                a0 *= t0                        // prod_q62 in [0, 2^62]
+                invoke math.isqrt_64            // factor_y_q31 in [0, 2^31]
+                ca := r0
+                t0 = mem64[stack + frame.ry]
+                movi @t1, 0x100000000
+                if t0 <u t1 then
+                    t0 *= ca
+                    movi @t1, 0x40000000
+                    t0 += t1
+                    t0 >>= 31
+                    r0 := t0
+                else
+                    a0 := t0
+                    a1 := ca
+                    movi @t1, 16384
+                    a1 += t1
+                    a1 >>= 15
+                    invoke math.fixed_mul_q16
+                    if r1 ~= 0 then
+                        goto .line_fallback
+                    end
+                end
+                t0 = mem64[stack + frame.x1p]
+                if t0 <s 0 then
+                    r0 = -r0
+                end
+                if k >s 0 then
+                    r0 = -r0
+                end
+                mem64[stack + frame.cyp] = r0
+            end
+            goto .have_center
+
+        .scale_up_large:
+            // |x1p| >= rx or |y1p| >= ry -> lam >= 1; compute sqrt(u^2 + v^2) = max(u,v)*sqrt(1 + (min/max)^2)
+            a0 := px
+            a1 = mem64[stack + frame.rx]
             invoke math.fixed_div_q16
             if r1 ~= 0 then
                 goto .line_fallback
             end
             ca := r0
-            a0 := ca
-            a1 := ca
-            invoke math.fixed_mul_q16
-            if r1 ~= 0 then
-                goto .line_fallback
-            end
-            px := r0
-
-            a0 = mem64[stack + frame.ny1]
-            a1 = mem64[stack + frame.nry]
+            a0 := py
+            a1 = mem64[stack + frame.ry]
             invoke math.fixed_div_q16
             if r1 ~= 0 then
                 goto .line_fallback
             end
             sa := r0
+            if sa >u ca then
+                t0 := ca
+                ca := sa
+                sa := t0
+            end
+            if ca == 0 then
+                goto .line_fallback
+            end
             a0 := sa
-            a1 := sa
-            invoke math.fixed_mul_q16
+            a1 := ca
+            invoke math.fixed_div_q16           // r_q16 in [0, 65536]
             if r1 ~= 0 then
                 goto .line_fallback
             end
-            px += r0                            // lam_q16
-
+            a0 := r0
+            a0 *= a0                            // r^2 in Q32
+            movi @t0, 0x100000000               // 1.0 in Q32
+            a0 += t0
+            invoke math.isqrt_64                // hypot_unit_q16 in [65536, 92682]
+            a1 := r0
+            a0 := ca
+            invoke math.fixed_mul_q16           // s_q16 = sqrt(lam)
+            if r1 ~= 0 then
+                goto .line_fallback
+            end
+            ca := r0
             movi @t0, math.FIXED_ONE
-            if px >u t0 then
-                // Scale rx, ry, nrx, nry up by sqrt(lam_q16) in Q16
-                a0 := px
-                a0 <<= 16
-                invoke math.isqrt_64            // s_q16
-                ca := r0
-
+            if ca >u t0 then
                 a0 = mem64[stack + frame.rx]
                 a1 := ca
                 invoke math.fixed_mul_q16
+                if r1 ~= 0 then
+                    goto .line_fallback
+                end
                 mem64[stack + frame.rx] = r0
 
                 a0 = mem64[stack + frame.ry]
                 a1 := ca
                 invoke math.fixed_mul_q16
-                mem64[stack + frame.ry] = r0
-
-                a0 = mem64[stack + frame.nrx]
-                a1 := ca
-                invoke math.fixed_mul_q16
-                mem64[stack + frame.nrx] = r0
-
-                a0 = mem64[stack + frame.nry]
-                a1 := ca
-                invoke math.fixed_mul_q16
-                mem64[stack + frame.nry] = r0
-
-                // Center is at midpoint (cxp = 0, cyp = 0) when radii were scaled up!
-                t0 = 0
-                mem64[stack + frame.cxp] = t0
-                mem64[stack + frame.cyp] = t0
-            else
-                // Compute coef = sqrt(max(0, (1 - lam) / lam)) in Q16!
-                // Note: ((rx*ry)^2 - (rx*y1p)^2 - (ry*x1p)^2) / ((rx*y1p)^2 + (ry*x1p)^2) == (1 - lam) / lam !!
-                // WHOA — algebraically exact and immune to tiny-radius underflow!
-                if px == 0 then
-                    t0 = 0
-                    mem64[stack + frame.cxp] = t0
-                    mem64[stack + frame.cyp] = t0
-                else
-                    movi @a0, math.FIXED_ONE
-                    a0 -= px                    // 1 - lam (>= 0)
-                    a1 := px                    // lam (> 0)
-                    invoke math.fixed_div_q16
-                    if r1 ~= 0 then
-                        r0 = 0
-                    end
-                    a0 := r0
-                    a0 <<= 16
-                    invoke math.isqrt_64        // coef_q16 >= 0
-                    t0 = mem64[stack + frame.large]
-                    t1 = mem64[stack + frame.sweep]
-                    if t0 == t1 then
-                        r0 = -r0
-                    end
-                    ca := r0                    // signed coef_q16
-
-                    // cxp = coef * (rx * y1p / ry), cyp = -coef * (ry * x1p / rx)
-                    a0 = mem64[stack + frame.nrx]
-                    a1 = mem64[stack + frame.nry]
-                    invoke math.fixed_div_q16   // rx / ry
-                    a0 := r0
-                    a1 = mem64[stack + frame.y1p]
-                    invoke math.fixed_mul_q16
-                    a1 := r0
-                    a0 := ca
-                    invoke math.fixed_mul_q16
-                    mem64[stack + frame.cxp] = r0
-
-                    a0 = mem64[stack + frame.nry]
-                    a1 = mem64[stack + frame.nrx]
-                    invoke math.fixed_div_q16   // ry / rx
-                    a0 := r0
-                    a1 = mem64[stack + frame.x1p]
-                    invoke math.fixed_mul_q16
-                    a1 := r0
-                    a0 := ca
-                    a0 = -a0
-                    invoke math.fixed_mul_q16
-                    mem64[stack + frame.cyp] = r0
+                if r1 ~= 0 then
+                    goto .line_fallback
                 end
+                mem64[stack + frame.ry] = r0
             end
+            t0 = 0
+            mem64[stack + frame.cxp] = t0
+            mem64[stack + frame.cyp] = t0
+
+        .have_center:
 
             // Transform center back: cx = cphi*cxp - sphi*cyp + (x1+x2)/2, cy = sphi*cxp + cphi*cyp + (y1+y2)/2
             a0 = mem64[stack + frame.cphi]
@@ -3155,14 +3427,48 @@ flatten_arc:
             movi @t1, math.DEG_360_Q16
             t0 = mem64[stack + frame.sweep]
             if t0 ~= 0 then
-                // sweep=1 -> dth in (0, 360]
-                if r0 <=s 0 then
+                // sweep=1 -> wrap into [0, 360)
+                if r0 <s 0 then
                     r0 += t1
                 end
+                t0 = mem64[stack + frame.large]
+                if t0 == 0 then
+                    // large=0: true dth in (0, 180]; 0 or >181 deg means micro-arc quantization wraparound
+                    if r0 == 0 then
+                        goto .line_fallback
+                    end
+                    movi @t1, math.DEG_180_Q16 + math.FIXED_ONE
+                    if r0 >s t1 then
+                        goto .line_fallback
+                    end
+                else
+                    // large=1: true dth in [180, 360]; 0 means ~360 deg
+                    if r0 == 0 then
+                        r0 := t1
+                    end
+                end
             else
-                // sweep=0 -> dth in [-360, 0)
-                if r0 >=s 0 then
+                // sweep=0 -> wrap into (-360, 0]
+                if r0 >s 0 then
                     r0 -= t1
+                end
+                t0 = mem64[stack + frame.large]
+                if t0 == 0 then
+                    // large=0: true dth in [-180, 0); 0 or <-181 deg means micro-arc quantization wraparound
+                    if r0 == 0 then
+                        goto .line_fallback
+                    end
+                    movi @t1, math.DEG_180_Q16 + math.FIXED_ONE
+                    t1 = -t1
+                    if r0 <s t1 then
+                        goto .line_fallback
+                    end
+                else
+                    // large=1: true dth in [-360, -180]; 0 means ~-360 deg
+                    if r0 == 0 then
+                        r0 := t1
+                        r0 = -r0
+                    end
                 end
             end
             mem64[stack + frame.dth] = r0
@@ -6160,7 +6466,7 @@ paint_shape:
             invoke compute_max_sv_q16
             mem64[stack + frame.sv_q16] = r0
 
-            // blur_rad = ceil(blur_r * sv)
+            // blur_rad = round(blur_r * sv)
             a0 = mem64[st_r + DrawState.blur_r_q16]
             if a0 >s 0 then
                 a1 = mem64[stack + frame.sv_q16]
@@ -6172,7 +6478,7 @@ paint_shape:
                     r0 = 0
                     goto .restore
                 end
-                movi @t0, 65535
+                movi @t0, math.FIXED_HALF
                 r0 += t0
                 r0 >>= 16
                 if r0 >u MAX_BLUR_RADIUS then
