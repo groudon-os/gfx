@@ -3356,7 +3356,7 @@ parse_raster_block:
             a3 = mem64[stack + frame.rgba_cap]
             addr_stack @a4, frame.pinfo
             addr_stack @a5, frame.pscr
-            invoke png.png_decode
+            invoke png.decode
             if r0 == 0 then
                 a0 := ctx
                 a1 = rast.ERR_SYNTAX
@@ -7016,7 +7016,7 @@ render_doc:
                 a0 = mem64[stack + frame.src_p]
                 a1 = mem64[stack + frame.src_l]
                 a2 := ar_base
-                invoke deflate.deflate_decompress
+                invoke deflate.decompress
                 if r1 == 0 then
                     r0 = rast.ERR_SYNTAX
                     goto .ret_err

@@ -1505,7 +1505,7 @@ blit_retina:
             a2 = mem64[stack + frame.src_w]
             a3 = mem64[stack + frame.src_h]
             a4 = mem64[stack + frame.src_str]
-            invoke blit.blit_surface_init
+            invoke blit.surface_init
             if res ~= 0 then
                 goto .ret
             end
@@ -1537,21 +1537,21 @@ blit_retina:
                         a0 = mem64[stack + frame.surf]
                         addr_stack @a1, frame.src_surf
                         if t1 ~= 0 then
-                            invoke blit.blit_copy_premul
+                            invoke blit.copy_premul
                         else
-                            invoke blit.blit_copy_opaque
+                            invoke blit.copy_opaque
                         end
                     else
                         mem32[a2 + blit.BlitRoundOp.radius_px] = t0:32
                         if t1 ~= 0 then
-                            t0 = blit.BLIT_MODE_PREMUL
+                            t0 = blit.MODE_PREMUL
                         else
-                            t0 = blit.BLIT_MODE_OPAQUE
+                            t0 = blit.MODE_OPAQUE
                         end
                         mem32[a2 + blit.BlitRoundOp.mode] = t0:32
                         a0 = mem64[stack + frame.surf]
                         addr_stack @a1, frame.src_surf
-                        invoke blit.blit_rounded_clip
+                        invoke blit.copy_rounded
                     end
                     goto .ret
                 end
@@ -1567,7 +1567,7 @@ blit_retina:
                 a3 &= BLIT_FLAG_PREMUL
                 if t1 == 0 then
                     if a3 == 0 then
-                        // Nearest + opaque -> delegate to blit_scaled_nearest
+                        // Nearest + opaque -> delegate to blit.scale_nearest
                         addr_stack @a2, frame.op_buf
                         t0 = 0
                         mem32[a2 + blit.BlitScaleOp.sx] = t0:32
@@ -1586,12 +1586,12 @@ blit_retina:
                         mem32[a2 + blit.BlitScaleOp.dh] = t0:32
                         a0 = mem64[stack + frame.surf]
                         addr_stack @a1, frame.src_surf
-                        invoke blit.blit_scaled_nearest
+                        invoke blit.scale_nearest
                         goto .ret
                     end
                 else
                     if a3 ~= 0 then
-                        // Bilinear + premul -> delegate to blit_scaled_bilinear_premul
+                        // Bilinear + premul -> delegate to blit.scale_bilinear
                         addr_stack @a2, frame.op_buf
                         t0 = 0
                         mem32[a2 + blit.BlitScaleOp.sx] = t0:32
@@ -1610,7 +1610,7 @@ blit_retina:
                         mem32[a2 + blit.BlitScaleOp.dh] = t0:32
                         a0 = mem64[stack + frame.surf]
                         addr_stack @a1, frame.src_surf
-                        invoke blit.blit_scaled_bilinear_premul
+                        invoke blit.scale_bilinear
                         goto .ret
                     end
                 end
