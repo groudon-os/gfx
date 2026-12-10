@@ -31,10 +31,22 @@ ERR_BAD_ARG        = rast.ERR_BAD_ARG
 RENDER_STRETCH     = rast.RENDER_STRETCH
 RENDER_DEFLATE     = rast.RENDER_DEFLATE
 
-PACK_KIND_RAW      = rast.PACK_KIND_RAW
-PACK_KIND_DEFLATE  = rast.PACK_KIND_DEFLATE
-PACK_FLAG_SYMBOLIC = rast.PACK_FLAG_SYMBOLIC
-PACK_FLAG_COLOR    = rast.PACK_FLAG_COLOR
+PACK_KIND_RAW            = rast.PACK_KIND_RAW
+PACK_KIND_DEFLATE        = rast.PACK_KIND_DEFLATE
+PACK_FLAG_SYMBOLIC       = rast.PACK_FLAG_SYMBOLIC
+PACK_FLAG_COLOR          = rast.PACK_FLAG_COLOR
+
+LOOP_INFINITE            = rast.LOOP_INFINITE
+LOOP_ONCE                = rast.LOOP_ONCE
+LOOP_PINGPONG            = rast.LOOP_PINGPONG
+LOOP_COUNT               = rast.LOOP_COUNT
+
+DOC_FLAG_HAS_HOTSPOT     = rast.DOC_FLAG_HAS_HOTSPOT
+DOC_FLAG_ANIM_FRAMES     = rast.DOC_FLAG_ANIM_FRAMES
+DOC_FLAG_ANIM_CONTINUOUS = rast.DOC_FLAG_ANIM_CONTINUOUS
+
+FRAME_AUTO               = rast.FRAME_AUTO
+MAX_FRAMES               = rast.MAX_FRAMES
 
 // ============================================================================
 // Canonical Public Structs (layout=c, compile-time assert verified)
@@ -97,9 +109,76 @@ assert RenderSpec.tint_argb   == 48
 assert RenderSpec.flags       == 52
 assert RenderSpec.out_diag    == 56
 
+struct DocumentInfo, layout=c
+    canvas_w_q16:      i64  // +0
+    canvas_h_q16:      i64  // +8
+    hotspot_x_q16:     i64  // +16
+    hotspot_y_q16:     i64  // +24
+    frame_count:       u32  // +32
+    total_duration_ms: u32  // +36
+    loop_mode:         u16  // +40
+    loop_count:        u16  // +42
+    flags:             u32  // +44
+end
+assert DocumentInfo.SIZE              == 48
+assert DocumentInfo.ALIGN             == 8
+assert DocumentInfo.canvas_w_q16      == 0
+assert DocumentInfo.canvas_h_q16      == 8
+assert DocumentInfo.hotspot_x_q16     == 16
+assert DocumentInfo.hotspot_y_q16     == 24
+assert DocumentInfo.frame_count       == 32
+assert DocumentInfo.total_duration_ms == 36
+assert DocumentInfo.loop_mode         == 40
+assert DocumentInfo.loop_count        == 42
+assert DocumentInfo.flags             == 44
+assert DocumentInfo.SIZE              == parse.DocMeta.SIZE
+assert DocumentInfo.canvas_w_q16      == parse.DocMeta.canvas_w_q16
+assert DocumentInfo.canvas_h_q16      == parse.DocMeta.canvas_h_q16
+assert DocumentInfo.hotspot_x_q16     == parse.DocMeta.hotspot_x_q16
+assert DocumentInfo.hotspot_y_q16     == parse.DocMeta.hotspot_y_q16
+assert DocumentInfo.frame_count       == parse.DocMeta.frame_count
+assert DocumentInfo.total_duration_ms == parse.DocMeta.total_duration_ms
+assert DocumentInfo.loop_mode         == parse.DocMeta.loop_mode
+assert DocumentInfo.loop_count        == parse.DocMeta.loop_count
+assert DocumentInfo.flags             == parse.DocMeta.flags
+
+struct FrameTiming, layout=c
+    frame_index:    u32     // +0
+    delay_ms:       u32     // +4
+    next_change_ms: u32     // +8
+    finished:       u32     // +12
+end
+assert FrameTiming.SIZE           == 16
+assert FrameTiming.ALIGN          == 4
+assert FrameTiming.frame_index    == 0
+assert FrameTiming.delay_ms       == 4
+assert FrameTiming.next_change_ms == 8
+assert FrameTiming.finished       == 12
+assert FrameTiming.SIZE           == parse.FrameTime.SIZE
+assert FrameTiming.frame_index    == parse.FrameTime.frame_index
+assert FrameTiming.delay_ms       == parse.FrameTime.delay_ms
+assert FrameTiming.next_change_ms == parse.FrameTime.next_change_ms
+assert FrameTiming.finished       == parse.FrameTime.finished
+
+struct _SrcPrep, layout=c
+    src_ptr: u64            // +0
+    src_len: u64            // +8
+    ar_base: u64            // +16
+    ar_end:  u64            // +24
+end
+assert _SrcPrep.SIZE == 32
+
 // ============================================================================
 // Public Routine Contracts
 // ============================================================================
+
+contract _prepare_source
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 512
+    stack_net 0
+end
 
 // pack_find(pack_ptr: *const u8, pack_len: u64, name_ptr: *const u8, name_len: u64, out_entry: *PackEntry) -> err: u64
 // hydro: function pack_find(pack_ptr: *const u8, pack_len: u64, name_ptr: *const u8, name_len: u64, out_entry: *PackEntry): u64
@@ -118,6 +197,36 @@ contract validate
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
     stack_max 15360
+    stack_net 0
+end
+
+// inspect(spec: *const RenderSpec, out_info: *DocumentInfo) -> err: u64
+// hydro: function inspect(spec: *const RenderSpec, out_info: *DocumentInfo): u64
+contract inspect
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 2048
+    stack_net 0
+end
+
+// frame_at(spec: *const RenderSpec, time_ms: u32, out_timing: *FrameTiming) -> err: u64
+// hydro: function frame_at(spec: *const RenderSpec, time_ms: u32, out_timing: *FrameTiming): u64
+contract frame_at
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 3072
+    stack_net 0
+end
+
+// render_at(surface: *blit.BlitSurface, spec: *const RenderSpec, time_ms: u32, frame_idx: u32) -> err: u64
+// hydro: function render_at(surface: *blit.BlitSurface, spec: *const RenderSpec, time_ms: u32, frame_idx: u32): u64
+contract render_at
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 6144
     stack_net 0
 end
 
@@ -448,8 +557,8 @@ validate:
             ret
         end
 
-        // RenderCtx (448 B) + 384 * 8 B compact defs table (3072 B) = 3520 B (<= 3900 B AArch64 safe!)
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(ctx_buf: u8[448], defs_buf: u8[3072]), align 16
+        // RenderCtx (504 B) + 384 * 8 B compact defs table (3072 B) = 3576 B (<= 3900 B AArch64 safe!)
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(ctx_buf: u8[504], defs_buf: u8[3072]), align 16
             let diag @ abi.s0, src_s @ abi.s1, slen_s @ abi.s2
             diag := diag_in
             src_s := src_in
@@ -499,12 +608,293 @@ validate:
         ret
     end
 
+// _prepare_source(spec: *const RenderSpec, require_scratch: u64, out_prep: *_SrcPrep) -> err: u64
+// Validates spec/src_ptr, zeroes optional out_diag, optionally inflates RENDER_DEFLATE into scratch.
+_prepare_source:
+    do
+        let spec_in @ abi.arg0, req_in @ abi.arg1, prep_in @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if spec_in == 0 then
+            r0 = ERR_BAD_ARG
+            ret
+        end
+        t0 = mem64[spec_in + RenderSpec.out_diag]
+        if t0 ~= 0 then
+            t1 = 0
+            mem64[t0 + 0] = t1
+            mem64[t0 + 8] = t1
+        end
+        if prep_in == 0 then
+            r0 = ERR_BAD_ARG
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            let spec @ abi.s0, prep @ abi.s1, ar_base @ abi.s2, ar_end @ abi.s3, req @ abi.s4
+            spec := spec_in
+            prep := prep_in
+            req := req_in
+
+            t0 = mem64[spec + RenderSpec.src_ptr]
+            if t0 == 0 then
+                r0 = ERR_BAD_ARG
+                goto .ret_err
+            end
+            mem64[prep + _SrcPrep.src_ptr] = t0
+            t0 = mem64[spec + RenderSpec.src_len]
+            mem64[prep + _SrcPrep.src_len] = t0
+            t0 = 0
+            mem64[prep + _SrcPrep.ar_base] = t0
+            mem64[prep + _SrcPrep.ar_end] = t0
+
+            // Scratch arena is required when require_scratch != 0 OR (flags & RENDER_DEFLATE) != 0
+            t0:32 = mem32[spec + RenderSpec.flags]
+            t0 &= RENDER_DEFLATE
+            t1 := t0
+            t1 |= req
+            if t1 ~= 0 then
+                ar_base = mem64[spec + RenderSpec.scratch_ptr]
+                t1 = mem64[spec + RenderSpec.scratch_len]
+                if ar_base == 0 then
+                    r0 = ERR_OUT_OF_MEMORY
+                    goto .ret_err
+                end
+                ar_end := ar_base
+                ar_end += t1
+                if ar_end <u ar_base then
+                    r0 = ERR_BAD_ARG
+                    goto .ret_err
+                end
+                ar_base += 7
+                ar_base &= -8
+                if ar_base >=u ar_end then
+                    r0 = ERR_OUT_OF_MEMORY
+                    goto .ret_err
+                end
+
+                // Optional raw-deflate decompression into start of arena
+                if t0 ~= 0 then
+                    t1 := ar_end
+                    t1 -= ar_base
+                    movi @a0, deflate.DEFLATE_SCRATCH_BYTES + 64
+                    if t1 <u a0 then
+                        r0 = ERR_OUT_OF_MEMORY
+                        goto .ret_err
+                    end
+                    a4 := ar_end
+                    movi @a0, deflate.DEFLATE_SCRATCH_BYTES
+                    a4 -= a0
+                    a4 &= -8
+                    a3 := a4
+                    a3 -= ar_base               // dst_cap
+                    movi @a0, rast.MAX_SOURCE_BYTES
+                    if a3 >u a0 then
+                        a3 := a0
+                    end
+                    a0 = mem64[prep + _SrcPrep.src_ptr]
+                    a1 = mem64[prep + _SrcPrep.src_len]
+                    a2 := ar_base
+                    invoke deflate.decompress
+                    if r1 == 0 then
+                        r0 = ERR_SYNTAX
+                        goto .ret_err
+                    end
+                    mem64[prep + _SrcPrep.src_ptr] = ar_base
+                    mem64[prep + _SrcPrep.src_len] = r0
+                    ar_base += r0
+                    ar_base += 7
+                    ar_base &= -8
+                end
+
+                mem64[prep + _SrcPrep.ar_base] = ar_base
+                mem64[prep + _SrcPrep.ar_end] = ar_end
+            end
+
+            r0 = ERR_OK
+            goto .done
+
+        .ret_err:
+            t1 = mem64[spec + RenderSpec.out_diag]
+            if t1 ~= 0 then
+                mem32[t1 + Diagnostic.error_code] = r0:32
+            end
+        .done:
+        end
+        ret
+    end
+
+// inspect(spec: *const RenderSpec, out_info: *DocumentInfo) -> err: u64
+// Extracts canvas dimensions, hotspot, loop policy, frame count, duration, and animation flags.
+// Supports RENDER_DEFLATE via spec.scratch_ptr; scratch_ptr may be 0 for uncompressed sources.
+inspect:
+    do
+        let spec_in @ abi.arg0, info_in @ abi.arg1
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+        let r0 @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if info_in == 0 then
+            r0 = ERR_BAD_ARG
+            ret
+        end
+        t0 = 0
+        t1 = 0
+        while t1 <u DocumentInfo.SIZE do
+            mem64[info_in + t1] = t0
+            t1 += 8
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, locals(prep: u8[32], ctx_buf: u8[504]), align 16
+            let spec @ abi.s0, info @ abi.s1
+            spec := spec_in
+            info := info_in
+
+            a0 := spec
+            a1 = 0
+            addr_stack @a2, frame.prep
+            invoke _prepare_source
+            if r0 ~= ERR_OK then
+                goto .done
+            end
+
+            addr_stack @a0, frame.ctx_buf
+            t0 = 0
+            t1 = 0
+            while t1 <u rast.RenderCtx.SIZE do
+                mem64[a0 + t1] = t0
+                t1 += 8
+            end
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_ptr]
+            mem64[a0 + rast.RenderCtx.src_ptr] = t0
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_len]
+            mem64[a0 + rast.RenderCtx.src_len] = t0
+            t0 = 1
+            mem32[a0 + rast.RenderCtx.line] = t0:32
+            mem32[a0 + rast.RenderCtx.col] = t0:32
+
+            a1 := info
+            a2 = 0
+            invoke parse.scan_doc_meta
+            if r0 ~= 0 then
+                r0 = ERR_OK
+            else
+                addr_stack @a0, frame.ctx_buf
+                t0:32 = mem32[a0 + rast.RenderCtx.err_code]
+                if t0 == 0 then
+                    t0 = ERR_SYNTAX
+                end
+                t1 = mem64[spec + RenderSpec.out_diag]
+                if t1 ~= 0 then
+                    mem32[t1 + Diagnostic.error_code] = t0:32
+                    a1:32 = mem32[a0 + rast.RenderCtx.err_line]
+                    mem32[t1 + Diagnostic.line] = a1:32
+                    a1:32 = mem32[a0 + rast.RenderCtx.err_col]
+                    mem32[t1 + Diagnostic.column] = a1:32
+                end
+                r0 := t0
+            end
+        .done:
+        end
+        ret
+    end
+
+// frame_at(spec: *const RenderSpec, time_ms: u32, out_timing: *FrameTiming) -> err: u64
+// Resolves active frame index, frame delay, exact next_change_ms, and finished flag for `time_ms`.
+frame_at:
+    do
+        let spec_in @ abi.arg0, tm_in @ abi.arg1, out_in @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if out_in == 0 then
+            r0 = ERR_BAD_ARG
+            ret
+        end
+        t0 = 0
+        mem64[out_in + 0] = t0
+        mem64[out_in + 8] = t0
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(prep: u8[32], info: u8[48], ctx_buf: u8[504], delays: u8[1024]), align 16
+            let spec @ abi.s0, tm @ abi.s1, out_t @ abi.s2
+            spec := spec_in
+            tm:32 := tm_in:32
+            out_t := out_in
+
+            a0 := spec
+            a1 = 0
+            addr_stack @a2, frame.prep
+            invoke _prepare_source
+            if r0 ~= ERR_OK then
+                goto .done
+            end
+
+            addr_stack @a0, frame.ctx_buf
+            t0 = 0
+            t1 = 0
+            while t1 <u rast.RenderCtx.SIZE do
+                mem64[a0 + t1] = t0
+                t1 += 8
+            end
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_ptr]
+            mem64[a0 + rast.RenderCtx.src_ptr] = t0
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_len]
+            mem64[a0 + rast.RenderCtx.src_len] = t0
+            t0 = 1
+            mem32[a0 + rast.RenderCtx.line] = t0:32
+            mem32[a0 + rast.RenderCtx.col] = t0:32
+
+            addr_stack @a1, frame.info
+            addr_stack @a2, frame.delays
+            invoke parse.scan_doc_meta
+            if r0 == 0 then
+                addr_stack @a0, frame.ctx_buf
+                t0:32 = mem32[a0 + rast.RenderCtx.err_code]
+                if t0 == 0 then
+                    t0 = ERR_SYNTAX
+                end
+                t1 = mem64[spec + RenderSpec.out_diag]
+                if t1 ~= 0 then
+                    mem32[t1 + Diagnostic.error_code] = t0:32
+                    a1:32 = mem32[a0 + rast.RenderCtx.err_line]
+                    mem32[t1 + Diagnostic.line] = a1:32
+                    a1:32 = mem32[a0 + rast.RenderCtx.err_col]
+                    mem32[t1 + Diagnostic.column] = a1:32
+                end
+                r0 := t0
+                goto .done
+            end
+
+            addr_stack @a0, frame.delays
+            addr_stack @a1, frame.info
+            a2 := tm
+            a3 := out_t
+            invoke parse.resolve_frame_timing
+            r0 = ERR_OK
+        .done:
+        end
+        ret
+    end
+
 // render(surface: *blit.BlitSurface, spec: *const RenderSpec) -> err: u64
-// 100% Transactional: renders into scratch-carved staging RGBA buffer, and ONLY composites
-// onto destination `surface` if the entire document succeeds with err == 0!
+// Legacy static entry point: delegates directly to render_at(surface, spec, 0, FRAME_AUTO).
 render:
     do
-        let surf_in @ abi.arg0, spec_in @ abi.arg1
+        let a2 @ abi.arg2, a3 @ abi.arg3
+        a2 = 0
+        movi @a3, FRAME_AUTO
+        tail_invoke render_at
+    end
+
+// render_at(surface: *blit.BlitSurface, spec: *const RenderSpec, time_ms: u32, frame_idx: u32) -> err: u64
+// 100% Transactional: validates EVERY frame, renders selected frame / continuous phase into scratch-carved
+// staging RGBA buffer, and ONLY composites onto destination `surface` if the entire document succeeds!
+render_at:
+    do
+        let surf_in @ abi.arg0, spec_in @ abi.arg1, tm_in @ abi.arg2, fidx_in @ abi.arg3
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
@@ -530,22 +920,17 @@ render:
             ret
         end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(surf: u64, spec: u64, diag: u64, src_p: u64, src_l: u64, dst_x: i64, dst_y: i64, dst_w: u64, dst_h: u64, blks: u64, cx0: i64, cy0: i64, cx1: i64, cy1: i64, py: i64, px: i64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(prep: u8[32], info: u8[48], timing: u8[16], surf: u64, spec: u64, diag: u64, tm_s: u64, fidx_s: u64, dst_x: i64, dst_y: i64, dst_w: u64, dst_h: u64, blks: u64, cx0: i64, cy0: i64, cx1: i64, cy1: i64, py: i64, px: i64, ar_mark: u64, tgt_f: u64, ph_q16: u64), align 16
             let ctx @ abi.s0, ar_base @ abi.s1, ar_end @ abi.s2, stage_p @ abi.s3, d_pix @ abi.s4, d_str @ abi.s5
 
             mem64[stack + frame.surf] = surf_in
             mem64[stack + frame.spec] = spec_in
+            tm_in:32 := tm_in:32
+            mem64[stack + frame.tm_s] = tm_in
+            fidx_in:32 := fidx_in:32
+            mem64[stack + frame.fidx_s] = fidx_in
             t0 = mem64[spec_in + RenderSpec.out_diag]
             mem64[stack + frame.diag] = t0
-
-            t0 = mem64[spec_in + RenderSpec.src_ptr]
-            if t0 == 0 then
-                r0 = ERR_BAD_ARG
-                goto .ret_err
-            end
-            mem64[stack + frame.src_p] = t0
-            t0 = mem64[spec_in + RenderSpec.src_len]
-            mem64[stack + frame.src_l] = t0
 
             // Validate target dimensions (Spec 13 §11: 1..8192 per axis, <= 16,777,216 pixels)
             t0:32 = mem32[spec_in + RenderSpec.dst_x]
@@ -590,65 +975,19 @@ render:
             mem64[stack + frame.dst_w] = t0
             mem64[stack + frame.dst_h] = t1
 
-            // Setup 8-byte aligned scratch arena [ar_base .. ar_end)
+            // Validate source, scratch arena, and optional RENDER_DEFLATE decompression
             a0 = mem64[stack + frame.spec]
-            ar_base = mem64[a0 + RenderSpec.scratch_ptr]
-            t0 = mem64[a0 + RenderSpec.scratch_len]
-            if ar_base == 0 then
-                r0 = ERR_OUT_OF_MEMORY
-                goto .ret_err
-            end
-            ar_end := ar_base
-            ar_end += t0
-            if ar_end <u ar_base then
-                r0 = ERR_BAD_ARG
-                goto .ret_err
-            end
-            ar_base += 7
-            ar_base &= -8
-            if ar_base >=u ar_end then
-                r0 = ERR_OUT_OF_MEMORY
-                goto .ret_err
+            a1 = 1
+            addr_stack @a2, frame.prep
+            invoke _prepare_source
+            if r0 ~= ERR_OK then
+                goto .done
             end
 
-            // Optional raw-deflate decompression (flags & RENDER_DEFLATE) into start of arena!
-            t0:32 = mem32[a0 + RenderSpec.flags]
-            t0 &= RENDER_DEFLATE
-            if t0 ~= 0 then
-                t1 := ar_end
-                t1 -= ar_base
-                movi @a0, deflate.DEFLATE_SCRATCH_BYTES + 64
-                if t1 <u a0 then
-                    r0 = ERR_OUT_OF_MEMORY
-                    goto .ret_err
-                end
-                // Put 8 KiB deflate scratch at top of arena so inflated output starts cleanly at ar_base!
-                a4 := ar_end
-                movi @a0, deflate.DEFLATE_SCRATCH_BYTES
-                a4 -= a0
-                a4 &= -8
-                a3 := a4
-                a3 -= ar_base                   // dst_cap
-                movi @a0, rast.MAX_SOURCE_BYTES
-                if a3 >u a0 then
-                    a3 := a0
-                end
-                a0 = mem64[stack + frame.src_p]
-                a1 = mem64[stack + frame.src_l]
-                a2 := ar_base
-                invoke deflate.decompress
-                if r1 == 0 then
-                    r0 = ERR_SYNTAX
-                    goto .ret_err
-                end
-                mem64[stack + frame.src_p] = ar_base
-                mem64[stack + frame.src_l] = r0
-                ar_base += r0
-                ar_base += 7
-                ar_base &= -8
-            end
+            ar_base = mem64[stack + frame.prep + _SrcPrep.ar_base]
+            ar_end = mem64[stack + frame.prep + _SrcPrep.ar_end]
 
-            // Carve RenderCtx (448 B) at ar_base
+            // Carve RenderCtx (504 B) at ar_base
             t0 := ar_end
             t0 -= ar_base
             if t0 <u rast.RenderCtx.SIZE then
@@ -667,9 +1006,9 @@ render:
             mem64[ctx + rast.RenderCtx.arena_base] = ar_base
             mem64[ctx + rast.RenderCtx.arena_pos] = ar_base
             mem64[ctx + rast.RenderCtx.arena_end] = ar_end
-            t0 = mem64[stack + frame.src_p]
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_ptr]
             mem64[ctx + rast.RenderCtx.src_ptr] = t0
-            t0 = mem64[stack + frame.src_l]
+            t0 = mem64[stack + frame.prep + _SrcPrep.src_len]
             mem64[ctx + rast.RenderCtx.src_len] = t0
             a0 = mem64[stack + frame.spec]
             t0:32 = mem32[a0 + RenderSpec.tint_argb]
@@ -679,6 +1018,97 @@ render:
             t0 = 1
             mem32[ctx + rast.RenderCtx.line] = t0:32
             mem32[ctx + rast.RenderCtx.col] = t0:32
+
+            // Pre-pass: temporarily carve 1024 B delays[256] from arena, scan metadata, resolve target_frame & phase_q16, then rewind!
+            mem64[stack + frame.ar_mark] = ar_base
+            a0 := ctx
+            movi @a1, MAX_FRAMES * 4
+            invoke rast.arena_alloc
+            if r0 == 0 then
+                r0 = ERR_OUT_OF_MEMORY
+                goto .ret_err
+            end
+            d_pix := r0                         // temporary delays[256] pointer
+
+            a0 := ctx
+            addr_stack @a1, frame.info
+            a2 := d_pix
+            invoke parse.scan_doc_meta
+            if r0 == 0 then
+                t0:32 = mem32[ctx + rast.RenderCtx.err_code]
+                if t0 == 0 then
+                    t0 = ERR_SYNTAX
+                end
+                t1 = mem64[stack + frame.diag]
+                if t1 ~= 0 then
+                    mem32[t1 + Diagnostic.error_code] = t0:32
+                    a0:32 = mem32[ctx + rast.RenderCtx.err_line]
+                    mem32[t1 + Diagnostic.line] = a0:32
+                    a0:32 = mem32[ctx + rast.RenderCtx.err_col]
+                    mem32[t1 + Diagnostic.column] = a0:32
+                end
+                r0 := t0
+                goto .done
+            end
+
+            // Resolve target_frame from frame_idx (FRAME_AUTO or explicit 0..frame_count-1)
+            t0 = mem64[stack + frame.fidx_s]
+            movi @t1, FRAME_AUTO
+            if t0 == t1 then
+                a0 := d_pix
+                addr_stack @a1, frame.info
+                a2 = mem64[stack + frame.tm_s]
+                addr_stack @a3, frame.timing
+                invoke parse.resolve_frame_timing
+                t0:32 = mem32[stack + frame.timing + FrameTiming.frame_index]
+                mem64[stack + frame.tgt_f] = t0
+            else
+                t1:32 = mem32[stack + frame.info + DocumentInfo.frame_count]
+                if t0 >=u t1 then
+                    r0 = ERR_RANGE
+                    goto .ret_err
+                end
+                mem64[stack + frame.tgt_f] = t0
+            end
+
+            // Compute effective cycle duration for continuous `*_to` transforms:
+            // explicit `duration MS` > sum of frame delays > 1000 ms default
+            a1:32 = mem32[ctx + rast.RenderCtx.explicit_dur_ms]
+            if a1 == 0 then
+                a1:32 = mem32[stack + frame.info + DocumentInfo.total_duration_ms]
+                if a1 == 0 then
+                    movi @a1, rast.DEFAULT_ANIM_DUR_MS
+                end
+            end
+            a0 = mem64[stack + frame.tm_s]
+            a2 = mem16[stack + frame.info + DocumentInfo.loop_mode]
+            a3 = mem16[stack + frame.info + DocumentInfo.loop_count]
+            invoke parse.compute_phase_q16
+            mem64[stack + frame.ph_q16] = r0
+
+            // Rewind arena_pos (zero permanent overhead from delays[256]!) & reset lexer/meta state for full execution
+            t0 = mem64[stack + frame.ar_mark]
+            mem64[ctx + rast.RenderCtx.arena_pos] = t0
+            t0 = 0
+            mem64[ctx + rast.RenderCtx.pos] = t0
+            mem64[ctx + rast.RenderCtx.hotspot_x_q16] = t0
+            mem64[ctx + rast.RenderCtx.hotspot_y_q16] = t0
+            mem32[ctx + rast.RenderCtx.cur_frame] = t0:32
+            mem32[ctx + rast.RenderCtx.frame_total_ms] = t0:32
+            mem32[ctx + rast.RenderCtx.explicit_dur_ms] = t0:32
+            mem16[ctx + rast.RenderCtx.loop_mode] = t0
+            mem16[ctx + rast.RenderCtx.loop_count] = t0
+            mem32[ctx + rast.RenderCtx.doc_flags] = t0:32
+            t0 = 1
+            mem32[ctx + rast.RenderCtx.line] = t0:32
+            mem32[ctx + rast.RenderCtx.col] = t0:32
+
+            t0 = mem64[stack + frame.ph_q16]
+            mem64[ctx + rast.RenderCtx.phase_q16] = t0
+            t0 = mem64[stack + frame.tm_s]
+            mem32[ctx + rast.RenderCtx.time_ms] = t0:32
+            t0 = mem64[stack + frame.tgt_f]
+            mem32[ctx + rast.RenderCtx.target_frame] = t0:32
 
             // Allocate staging surface (dst_w * dst_h * 4 bytes, zeroed = transparent!)
             a1 = mem64[stack + frame.dst_w]

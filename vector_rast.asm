@@ -31,6 +31,28 @@ PACK_KIND_DEFLATE = 3
 PACK_FLAG_SYMBOLIC = 1
 PACK_FLAG_COLOR    = 2
 
+// Spec 13 §13 Animation & Metadata Constants
+LOOP_INFINITE            = 0
+LOOP_ONCE                = 1
+LOOP_PINGPONG            = 2
+LOOP_COUNT               = 3
+
+DOC_FLAG_HAS_HOTSPOT     = 1
+DOC_FLAG_ANIM_FRAMES     = 2
+DOC_FLAG_ANIM_CONTINUOUS = 4
+
+// Internal RenderCtx metadata tracking flags (high bits of doc_flags)
+META_SEEN_LOOP           = 8
+META_SEEN_DURATION       = 16
+META_SEEN_DRAW           = 32
+
+FRAME_AUTO               = 0xFFFFFFFF
+MAX_FRAMES               = 256
+MIN_DELAY_MS             = 16
+MAX_DURATION_MS          = 3600000
+MAX_LOOP_COUNT           = 10000
+DEFAULT_ANIM_DUR_MS      = 1000
+
 // Spec 13 §11 Baseline Resource Limits
 MAX_SOURCE_BYTES   = 16777216           // 16 MiB
 MAX_LINE_BYTES     = 1048576            // 1 MiB
@@ -295,12 +317,25 @@ struct RenderCtx, layout=c
     raster_pixels: u64      // +416
     tol_local_q16: i64      // +424  local flattening tolerance for current shape
     // Bounding box of current edges in cur_surface pixels (+432..+447)
-    edge_min_x:    i32      // +432
-    edge_min_y:    i32      // +436
-    edge_max_x:    i32      // +440
-    edge_max_y:    i32      // +444
+    edge_min_x:      i32      // +432
+    edge_min_y:      i32      // +436
+    edge_max_x:      i32      // +440
+    edge_max_y:      i32      // +444
+    // Spec 13 §13 Animation & Metadata state (+448..+503)
+    hotspot_x_q16:   i64      // +448
+    hotspot_y_q16:   i64      // +456
+    phase_q16:       u64      // +464  precomputed [0..65536] for *_to transforms
+    time_ms:         u32      // +472  caller timestamp in ms
+    target_frame:    u32      // +476  resolved active frame index 0..frame_count-1
+    cur_frame:       u32      // +480  frame counter during parse_stream
+    frame_total_ms:  u32      // +484  cumulative frame delay ms during parse_stream
+    explicit_dur_ms: u32      // +488  explicit `duration MS` (0 if absent)
+    loop_mode:       u16      // +492  LOOP_*
+    loop_count:      u16      // +494  repeat count when LOOP_COUNT, else 0
+    doc_flags:       u32      // +496  DOC_FLAG_* | META_SEEN_*
+    _pad1:           u32      // +500
 end
-assert RenderCtx.SIZE == 448
+assert RenderCtx.SIZE == 504
 
 // ============================================================================
 // Machine-Checked Contracts
