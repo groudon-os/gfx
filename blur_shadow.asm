@@ -492,7 +492,8 @@ blur_box_separable:
 
 // draw_elevation_shadow(arg0=surf:*BlitSurface, arg1=spec:*ShadowSpec)
 // Multi-layer elementary-style soft rounded drop shadow clipped strictly to surf.clip_*,
-// jumping over the opaque caster inner rectangle in O(1) per scanline.
+// masking out the entire caster rounded rectangle (O(1) scanline skip + exact corner arc test)
+// so translucent glass surfaces never suffer dark edge bleed or lighter-center artifacts.
 draw_elevation_shadow:
     do
         let surf_in @ abi.arg0, spec_in @ abi.arg1
@@ -507,11 +508,10 @@ draw_elevation_shadow:
             ret
         end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(surf: u64, spec: u64, pixels: u64, stride: u64, bx: u64, by: u64, bw: u64, bh: u64, rad: u64, rad2: u64, max_d: u64, inv_max_d: u64, peak_a: u64, ix0: u64, ix1: u64, iy0: u64, iy1: u64, skip_x0: u64, skip_x1: u64, skip_y0: u64, skip_y1: u64, x0: u64, y0: u64, x1: u64, y1: u64, py: u64, qy: u64, dst_ptr: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(surf: u64, cy: u64, pixels: u64, stride: u64, bx: u64, by: u64, bw: u64, bh: u64, rad: u64, rad2: u64, max_d: u64, inv_max_d: u64, peak_a: u64, bx1: u64, cy1: u64, iy0: u64, iy1: u64, skip_x0: u64, skip_x1: u64, skip_y0: u64, skip_y1: u64, x0: u64, rad2_sq: u64, ciy0: u64, y1: u64, py: u64, ciy1: u64, dst_ptr: u64, cqy: u64, row_s0: u64, row_s1: u64), align 16
             let px @ abi.s0, x1_r @ abi.s1, ix0_r @ abi.s2, ix1_r @ abi.s3, qy_r @ abi.s4, qx @ abi.s5
 
             mem64[stack + frame.surf] = surf_in
-            mem64[stack + frame.spec] = spec_in
             t0 = mem64[surf_in + blit.BlitSurface.pixels]
             if t0 == 0 then
                 goto .ret
@@ -575,8 +575,11 @@ draw_elevation_shadow:
             t0 := a2
             t0 <<= 1                // rad2 = 2 * rad (half-pixel units)
             mem64[stack + frame.rad2] = t0
+            t1 := t0
+            t1 *= t0                // rad2_sq = (2 * rad)^2 for exact corner arc cutout
+            mem64[stack + frame.rad2_sq] = t1
 
-            // Caster origin (cx, cy) and opaque interior skip box [cx+r, cx+bw-r) x [cy+r, cy+bh-r)
+            // Caster origin (bx, cy), bounds [bx, bx1) x [cy, cy1), and inner skip box [bx+r, bx+bw-r) x [cy+r, cy+bh-r)
             t0:32 = mem32[ix0_r + ShadowSpec.x]
             t0 <<= 32
             t0 >>>= 32
@@ -588,20 +591,27 @@ draw_elevation_shadow:
             t1 := t0
             a0 = mem64[stack + frame.bw]
             t1 += a0
+            mem64[stack + frame.bx1] = t1
             t1 -= a2
             mem64[stack + frame.skip_x1] = t1
 
             t0:32 = mem32[ix0_r + ShadowSpec.y]
             t0 <<= 32
             t0 >>>= 32
+            mem64[stack + frame.cy] = t0
             t1 := t0
             t1 += a2
             mem64[stack + frame.skip_y0] = t1
+            t1 <<= 1
+            mem64[stack + frame.ciy0] = t1
             t1 := t0
             a0 = mem64[stack + frame.bh]
             t1 += a0
+            mem64[stack + frame.cy1] = t1
             t1 -= a2
             mem64[stack + frame.skip_y1] = t1
+            t1 <<= 1
+            mem64[stack + frame.ciy1] = t1
 
             // Shadow box vertical origin by = cy + offset_y
             a0:32 = mem32[ix0_r + ShadowSpec.offset_y]
@@ -610,18 +620,14 @@ draw_elevation_shadow:
             t0 += a0
             mem64[stack + frame.by] = t0
 
-            // Shadow core arc-center rect in 2x half-pixel coordinates
+            // Shadow & caster core arc-center X in 2x half-pixel coordinates
             ix0_r = mem64[stack + frame.bx]
             ix0_r += a2
             ix0_r <<= 1
-            mem64[stack + frame.ix0] = ix0_r
 
-            ix1_r = mem64[stack + frame.bx]
-            t1 = mem64[stack + frame.bw]
-            ix1_r += t1
+            ix1_r = mem64[stack + frame.bx1]
             ix1_r -= a2
             ix1_r <<= 1
-            mem64[stack + frame.ix1] = ix1_r
 
             t0 = mem64[stack + frame.by]
             t0 += a2
@@ -662,9 +668,7 @@ draw_elevation_shadow:
             end
             mem64[stack + frame.x0] = t0
 
-            t0 = mem64[stack + frame.bx]
-            t1 = mem64[stack + frame.bw]
-            t0 += t1
+            t0 = mem64[stack + frame.bx1]
             t0 += a0
             t1:32 = mem32[px + blit.BlitSurface.clip_x1]
             t1 <<= 32
@@ -677,7 +681,6 @@ draw_elevation_shadow:
                 t0 := t1
             end
             x1_r := t0
-            mem64[stack + frame.x1] = x1_r
             t1 = mem64[stack + frame.x0]
             if t1 >=s x1_r then
                 goto .ret
@@ -694,7 +697,7 @@ draw_elevation_shadow:
             if t1 >s t0 then
                 t0 := t1
             end
-            mem64[stack + frame.y0] = t0
+            mem64[stack + frame.py] = t0
 
             t0 = mem64[stack + frame.by]
             t1 = mem64[stack + frame.bh]
@@ -711,15 +714,14 @@ draw_elevation_shadow:
                 t0 := t1
             end
             mem64[stack + frame.y1] = t0
-            t1 = mem64[stack + frame.y0]
+            t1 = mem64[stack + frame.py]
             if t1 >=s t0 then
                 goto .ret
             end
 
             // Scanline loop
-            mem64[stack + frame.py] = t1
             while t1 <s t0 do
-                // Compute vertical core distance qy at pixel center py2 = 2*py + 1
+                // Compute vertical shadow core distance qy & caster core distance cqy at pixel center py2 = 2*py + 1
                 a0 := t1
                 a0 <<= 1
                 a0 += 1
@@ -734,7 +736,52 @@ draw_elevation_shadow:
                 else
                     qy_r = 0
                 end
-                mem64[stack + frame.qy] = qy_r
+
+                a1 = mem64[stack + frame.ciy0]
+                a2 = mem64[stack + frame.ciy1]
+                if a0 <s a1 then
+                    a1 -= a0
+                    mem64[stack + frame.cqy] = a1
+                elseif a0 >s a2 then
+                    a0 -= a2
+                    mem64[stack + frame.cqy] = a0
+                else
+                    a0 = 0
+                    mem64[stack + frame.cqy] = a0
+                end
+
+                // Precompute O(1) horizontal caster interior skip span [row_s0, row_s1) for scanline py:
+                // - Middle band [skip_y0, skip_y1): skip full caster width [bx, bx1)
+                // - Corner bands [cy, skip_y0) U [skip_y1, cy1): skip straight interior [skip_x0, skip_x1)
+                // - Outside [cy, cy1): no skip (row_s0 = x1_r, row_s1 = x1_r)
+                a0 = mem64[stack + frame.cy]
+                a1 = mem64[stack + frame.cy1]
+                if t1 >=s a0 then
+                    if t1 <s a1 then
+                        a0 = mem64[stack + frame.skip_y0]
+                        a1 = mem64[stack + frame.skip_y1]
+                        if t1 >=s a0 then
+                            if t1 <s a1 then
+                                a0 = mem64[stack + frame.bx]
+                                a1 = mem64[stack + frame.bx1]
+                            else
+                                a0 = mem64[stack + frame.skip_x0]
+                                a1 = mem64[stack + frame.skip_x1]
+                            end
+                        else
+                            a0 = mem64[stack + frame.skip_x0]
+                            a1 = mem64[stack + frame.skip_x1]
+                        end
+                    else
+                        a0 := x1_r
+                        a1 := x1_r
+                    end
+                else
+                    a0 := x1_r
+                    a1 := x1_r
+                end
+                mem64[stack + frame.row_s0] = a0
+                mem64[stack + frame.row_s1] = a1
 
                 // Base pixel pointer for (x0, py)
                 t0 = mem64[stack + frame.stride]
@@ -746,33 +793,25 @@ draw_elevation_shadow:
                 a0 += t0
                 mem64[stack + frame.dst_ptr] = a0
 
-                x1_r = mem64[stack + frame.x1]
                 while px <s x1_r do
-                    // O(1) interior skip check: skip [skip_x0, skip_x1) when py in [skip_y0, skip_y1)
-                    t0 = mem64[stack + frame.py]
-                    t1 = mem64[stack + frame.skip_y0]
-                    if t0 >=s t1 then
-                        t1 = mem64[stack + frame.skip_y1]
-                        if t0 <s t1 then
-                            t0 = mem64[stack + frame.skip_x0]
-                            t1 = mem64[stack + frame.skip_x1]
-                            if t0 <s t1 then
-                                if px >=s t0 then
-                                    if px <s t1 then
-                                        // Jump px directly to min(skip_x1, x1_r)
-                                        if t1 >s x1_r then
-                                            t1 := x1_r
-                                        end
-                                        a0 := t1
-                                        a0 -= px
-                                        a0 <<= 2
-                                        a1 = mem64[stack + frame.dst_ptr]
-                                        a1 += a0
-                                        mem64[stack + frame.dst_ptr] = a1
-                                        px := t1
-                                        goto .check_x
-                                    end
+                    // O(1) interior skip check for this scanline
+                    t0 = mem64[stack + frame.row_s0]
+                    t1 = mem64[stack + frame.row_s1]
+                    if t0 <s t1 then
+                        if px >=s t0 then
+                            if px <s t1 then
+                                // Jump px directly to min(row_s1, x1_r)
+                                if t1 >s x1_r then
+                                    t1 := x1_r
                                 end
+                                a0 := t1
+                                a0 -= px
+                                a0 <<= 2
+                                a1 = mem64[stack + frame.dst_ptr]
+                                a1 += a0
+                                mem64[stack + frame.dst_ptr] = a1
+                                px := t1
+                                goto .check_x
                             end
                         end
                     end
@@ -789,6 +828,34 @@ draw_elevation_shadow:
                         qx -= ix1_r
                     else
                         qx = 0
+                    end
+
+                    // Exact caster rounded-corner cutout: never paint shadow inside the caster rounded rect!
+                    t0 = mem64[stack + frame.py]
+                    t1 = mem64[stack + frame.cy]
+                    if t0 >=s t1 then
+                        t1 = mem64[stack + frame.cy1]
+                        if t0 <s t1 then
+                            t0 = mem64[stack + frame.bx]
+                            if px >=s t0 then
+                                t0 = mem64[stack + frame.bx1]
+                                if px <s t0 then
+                                    a0 := qx
+                                    a0 *= qx
+                                    t1 = mem64[stack + frame.cqy]
+                                    t1 *= t1
+                                    a0 += t1
+                                    t1 = mem64[stack + frame.rad2_sq]
+                                    if a0 <=u t1 then
+                                        t1 = mem64[stack + frame.dst_ptr]
+                                        t1 += 4
+                                        mem64[stack + frame.dst_ptr] = t1
+                                        px += 1
+                                        goto .check_x
+                                    end
+                                end
+                            end
+                        end
                     end
 
                     // Exact Euclidean distance to core rect (0 sqrt on straight edges!)
