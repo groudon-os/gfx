@@ -1,6 +1,6 @@
 # gfx
 
-Pure dual-arch Kyogre assembly 2D graphics, Retina math, linear-light FontService & GVEC v1 vector engine
+Pure dual-arch Kyogre assembly 2D graphics, Retina math, blur/shadow effects, JPEG decoder & linear-light GFNT FontService (GVEC lives in `groudon-os/gvec`)
 
 Part of the **Groudon OS / Rayquaza Desktop** ecosystem (`https://github.com/groudon-os/groudon`).
 
