@@ -1,20 +1,24 @@
-// user/lib/gfx/font.asm — Pure Dual-Arch GFNT1 Typography Engine (Rayquaza FontService)
+// user/lib/gfx/font.asm — Pure Dual-Arch GFNT v2 Typography Engine (Rayquaza FontService)
+// Spec: docs/spec/16-gfnt-font-format.md (wire version 2)
 // Dependencies: std/gfx/blit.asm, std/compress/deflate.asm, user/lib/gfx/math.asm, user/lib/gfx/color.asm
 // Zero OS, zero heap, zero FP/SIMD, 0 bytes emitted on import, 100% PIC (`sysv_x64` + `aapcs64`).
 // Regions: text
 //
 // Rendering pipeline:
-//   - Unified GFNT1 pack (`fonts.gfnt`): Inter Regular/Medium/SemiBold/Bold + Roboto Mono Regular
-//     (arbitrary 1..8 faces, fully bounds-checked against pack_len).
-//   - Small/UI sizes (< 28 ppem): exact analytic signed-area integer outline rasterizer
-//     (cover + area prefix sum), vertical blue-zone & interior h-stem grid fitting,
-//     polarity-aware optical horizontal stem darkening, 4-phase 26.6 subpixel X positioning,
-//     grayscale AA default (elementary HIG), and opt-in 3x RGB LCD subpixel AA with
-//     balanced 5-tap FIR filter [8, 77, 86, 77, 8] / 256.
-//   - Display sizes (>= 28 ppem or FLAG_FORCE_MSDF): pure-integer bilinear Chlumsky MTSDF
-//     evaluator (median(R, G, B) + true-SDF A safety gate) with on-demand zlib chunk inflation.
+//   - Unified GFNT v2 container (1..16 faces, full-file Castagnoli CRC32C verification,
+//     strict bounds-checked sections, full Unicode U+0000..U+10FFFF cmap, dual-format kerning).
+//   - Authoritative outlines at ALL sizes when optional MTSDF is omitted (`msdf_len == 0`):
+//     exact analytic signed-area integer outline rasterizer (cover + area prefix sum,
+//     automatic horizontal band striping for huge display sizes in bounded cache arenas),
+//     vertical blue-zone & primary interior h-stem grid fitting, on-the-fly miter-clamped
+//     Q14 outward vertex normals for polarity-aware optical horizontal stem darkening,
+//     4-phase 26.6 subpixel X positioning, grayscale AA default (elementary HIG), and opt-in
+//     3x RGB LCD subpixel AA with balanced 5-tap FIR filter [8, 77, 86, 77, 8] / 256.
+//   - Optional MTSDF display acceleration (`msdf_len > 0` and >= 28 ppem or FLAG_FORCE_MSDF):
+//     pure-integer bilinear Chlumsky evaluator (median(R, G, B) + true-SDF A safety gate).
 //   - True 12-bit IEC 61966-2-1 linear-light compositing via color.to_linear12 / color.from_linear12
-//     plus 8-bucket perceptual contrast compensation from the GFNT1 pack.
+//     plus shared 8-bucket perceptual contrast LUT from color.contrast_lut_ptr (never embedded in .gfnt).
+//   - Optional secondary fallback pack (`set_fallback`) for transparent `.notdef` fallback.
 //   - Byte-bounded 4-way LRU glyph coverage cache with automatic arena wrap reset.
 
 import "std/gfx/blit.asm" as blit
@@ -34,20 +38,52 @@ ERR_CACHE_TOO_SMALL = 3
 ERR_NOT_INITIALIZED = 4
 ERR_INVALID_FACE    = 5
 
-// Rayquaza 5-face typography indices
+// Legacy 5-face typography index aliases (mapped cleanly to face slots 0..4)
 FACE_SANS_REGULAR   = 0             // Inter Regular (400)
 FACE_SANS_MEDIUM    = 1             // Inter Medium (500)
 FACE_SANS_SEMIBOLD  = 2             // Inter SemiBold (600)
 FACE_SANS_BOLD      = 3             // Inter Bold (700)
 FACE_MONO_REGULAR   = 4             // Roboto Mono Regular (400)
-MAX_FACES           = 8
+MAX_FACES           = 16
+FACE_FALLBACK_BASE  = 16            // Fallback pack face indices: 16 .. 16 + fb_num_faces - 1
+
+// GFNT v2 role / slant / width / kerning constants (Spec 16 §3)
+ROLE_SANS           = 0
+ROLE_SERIF          = 1
+ROLE_MONO           = 2
+ROLE_DISPLAY        = 3
+ROLE_SYMBOL         = 4
+ROLE_MAX            = 4
+
+SLANT_UPRIGHT       = 0
+SLANT_ITALIC        = 1
+SLANT_OBLIQUE       = 2
+SLANT_MAX           = 2
+
+WIDTH_NORMAL        = 0
+WIDTH_CONDENSED     = 1
+WIDTH_EXPANDED      = 2
+WIDTH_MAX           = 2
+
+KERN_NONE           = 0
+KERN_CLASS_MATRIX   = 1
+KERN_SORTED_PAIRS   = 2
+
+PACK_FLAG_HAS_CRC   = 1 << 0
+
+FACE_FLAG_MONOSPACE = 1 << 0
+FACE_FLAG_HAS_KERN  = 1 << 1
+FACE_FLAG_HAS_MSDF  = 1 << 2
+FACE_FLAGS_KNOWN    = 0x7
+
+HSTEM_UNUSED        = -32768
 
 // Rendering & shaping flags (0 = grayscale AA default per elementary HIG)
 FLAG_LCD_RGB        = 1 << 0        // opt-in 3x RGB LCD subpixel AA (opaque views only)
 FLAG_NO_HINT        = 1 << 1        // disable vertical blue-zone & h-stem snapping
 FLAG_NO_DARKEN      = 1 << 2        // disable optical horizontal stem darkening
-FLAG_NO_KERN        = 1 << 3        // disable GPOS class-pair kerning
-FLAG_FORCE_MSDF     = 1 << 4        // force Chlumsky MTSDF evaluator at any size
+FLAG_NO_KERN        = 1 << 3        // disable kerning
+FLAG_FORCE_MSDF     = 1 << 4        // force Chlumsky MTSDF evaluator when msdf_len > 0
 FLAG_TOP_Y          = 1 << 5        // treat base_y as top of line box (+ ascent)
 FLAG_MONO_GRID      = 1 << 6        // center each glyph on fixed cell_w pixel grid
 
@@ -59,24 +95,35 @@ MODE_LCD_RGB        = 1
 CACHE_SLOTS         = 2048
 CACHE_MASK          = 2047
 OFF_SLOTS           = 0             // 2048 * 32 = 65,536 B
-OFF_SCRATCH         = 65536         // 16,384 B (pts_x[512], pts_y[512], sub_row[512])
+OFF_SCRATCH         = 65536         // 16,384 B (pts_x[512], pts_y[512], nx_q14[512], sub_row[512])
 OFF_DEFLATE_WS      = 81920         // 8,192 B (DEFLATE_SCRATCH_BYTES)
 OFF_MSDF_CHUNK      = 90112         // 36,864 B (decompressed MTSDF chunk)
 OFF_ARENA           = 126976        // glyph coverage mask arena start
 MIN_CACHE_BYTES     = 192512        // OFF_ARENA + 65,536 B minimum cache size
 
-// Internal rasterizer & format limits
-MAX_RAST_COLS       = 384
-MAX_RAST_ROWS       = 144
+// Internal rasterizer & format limits (Spec 16 §5)
+MAX_RAST_COLS       = 512
+MAX_RAST_ROWS       = 384
 MAX_MSDF_DIM        = 384
+MAX_CONTOURS        = 64
 MAX_PTS             = 512
 MSDF_THRESHOLD_Q6   = 28 * 64
 MSDF_CHUNK_CAP      = 36864
 
 GFNT_MAGIC_LE       = 0x544E4647    // "GFNT"
-GFNT_VERSION        = 1
-GFNT_LUT_BYTES      = 6656          // 512 (S2L) + 4096 (L2S) + 2048 (CC)
-GFNT_CC_OFFSET      = 4608          // offset of 8x256 perceptual contrast table inside LUT block
+GFNT_VERSION        = 2
+GFNT_FILE_HDR_SIZE  = 48
+GFNT_FACE_DIR_SIZE  = 16
+GFNT_FACE_HDR_SIZE  = 96
+GFNT_GLYPH_SIZE     = 24
+GFNT_POINT_SIZE     = 6
+GFNT_MAX_BYTES      = 64 * 1024 * 1024
+GFNT_MAX_STRINGS    = 65536
+GFNT_MIN_UPEM       = 64
+GFNT_MAX_UPEM       = 16384
+GFNT_MAX_GLYPHS     = 65535
+GFNT_MAX_KERN_CLS   = 255
+GFNT_MAX_UNICODE    = 0x10FFFF
 
 // ============================================================================
 // Public & Internal Structs (layout=c with compile-time proofs)
@@ -140,52 +187,123 @@ assert Stats.msdf_rasts    == 12
 assert Stats.resets        == 16
 assert Stats.arena_used    == 20
 
-// Caller-owned FontService context (160 bytes, align 8)
-struct Service, layout=c
-    pack_ptr:      u64              // +0   *const u8 GFNT1 binary pack
-    pack_len:      u64              // +8   pack byte length
-    cache_ptr:     u64              // +16  *u8 caller-provided cache memory
-    cache_cap:     u64              // +24  cache byte capacity (>= MIN_CACHE_BYTES)
-    cc_ptr:        u64              // +32  *const u8 8x256 perceptual contrast LUT
-    face_offs:     u32[8]           // +40  validated face offsets within pack_ptr
-    face_lens:     u32[8]           // +72  validated face byte lengths
-    valid:         u32              // +104 1 when initialized
-    num_faces:     u32              // +108 number of faces in pack (1..8)
-    arena_pos:     u32              // +112 current mask arena bump cursor
-    arena_cap:     u32              // +116 mask arena byte capacity
-    msdf_cur_face: u32              // +120 cached decompressed MTSDF chunk face
-    msdf_cur_cid:  u32              // +124 cached decompressed MTSDF chunk index
-    msdf_cur_len:  u32              // +128 cached decompressed MTSDF chunk raw length
-    hits:          u32              // +132 cache hit counter
-    misses:        u32              // +136 cache miss counter
-    outline_rasts: u32              // +140 outline rasterization counter
-    msdf_rasts:    u32              // +144 MTSDF evaluation counter
-    resets:        u32              // +148 arena reset counter
-    lru_clock:     u32              // +152 monotonic 4-way LRU timestamp
-    _pad0:         u32              // +156 tail alignment padding
+// Public face metadata output (72 bytes, align 8)
+struct FaceInfo, layout=c
+    family_ptr:  u64                // +0  *const u8 UTF-8 family name in pack string table (0 if empty)
+    family_len:  u32                // +8  UTF-8 byte length of family name
+    style_len:   u32                // +12 UTF-8 byte length of style name
+    style_ptr:   u64                // +16 *const u8 UTF-8 style name in pack string table (0 if empty)
+    license_ptr: u64                // +24 *const u8 UTF-8 SPDX/license tag (0 if omitted)
+    license_len: u32                // +32 UTF-8 byte length of license tag
+    role:        u32                // +36 ROLE_* (0..4)
+    slant:       u32                // +40 SLANT_* (0..2)
+    weight:      u32                // +44 CSS weight (100..900)
+    width_class: u32                // +48 WIDTH_* (0..2)
+    kern_format: u32                // +52 KERN_* (0..2)
+    flags:       u32                // +56 FACE_FLAG_*
+    glyph_count: u32                // +60 number of glyphs (1..65535)
+    upem:        u32                // +64 units per em (64..16384)
+    _pad:        u32                // +68 tail alignment padding
 end
-assert Service.SIZE          == 160
-assert Service.ALIGN         == 8
-assert Service.pack_ptr      == 0
-assert Service.pack_len      == 8
-assert Service.cache_ptr     == 16
-assert Service.cache_cap     == 24
-assert Service.cc_ptr        == 32
-assert Service.face_offs     == 40
-assert Service.face_lens     == 72
-assert Service.valid         == 104
-assert Service.num_faces     == 108
-assert Service.arena_pos     == 112
-assert Service.arena_cap     == 116
-assert Service.msdf_cur_face == 120
-assert Service.msdf_cur_cid  == 124
-assert Service.msdf_cur_len  == 128
-assert Service.hits          == 132
-assert Service.misses        == 136
-assert Service.outline_rasts == 140
-assert Service.msdf_rasts    == 144
-assert Service.resets        == 148
-assert Service.lru_clock     == 152
+assert FaceInfo.SIZE        == 72
+assert FaceInfo.ALIGN       == 8
+assert FaceInfo.family_ptr  == 0
+assert FaceInfo.family_len  == 8
+assert FaceInfo.style_len   == 12
+assert FaceInfo.style_ptr   == 16
+assert FaceInfo.license_ptr == 24
+assert FaceInfo.license_len == 32
+assert FaceInfo.role        == 36
+assert FaceInfo.slant       == 40
+assert FaceInfo.weight      == 44
+assert FaceInfo.width_class == 48
+assert FaceInfo.kern_format == 52
+assert FaceInfo.flags       == 56
+assert FaceInfo.glyph_count == 60
+assert FaceInfo.upem        == 64
+
+// Caller-owned FontService context (392 bytes, align 8)
+struct Service, layout=c
+    pack_ptr:       u64             // +0   *const u8 primary GFNT v2 binary pack
+    pack_len:       u64             // +8   primary pack byte length
+    cache_ptr:      u64             // +16  *u8 caller-provided cache memory
+    cache_cap:      u64             // +24  cache byte capacity (>= MIN_CACHE_BYTES)
+    cc_ptr:         u64             // +32  *const u8 8x256 perceptual contrast LUT (from color.asm)
+    fb_pack_ptr:    u64             // +40  *const u8 optional fallback GFNT v2 binary pack
+    fb_pack_len:    u64             // +48  fallback pack byte length
+    face_offs:      u32[16]         // +56  validated primary face offsets within pack_ptr
+    face_lens:      u32[16]         // +120 validated primary face byte lengths
+    fb_face_offs:   u32[16]         // +184 validated fallback face offsets within fb_pack_ptr
+    fb_face_lens:   u32[16]         // +248 validated fallback face byte lengths
+    strings_off:    u32             // +312 primary string table offset
+    strings_len:    u32             // +316 primary string table length
+    fb_strings_off: u32             // +320 fallback string table offset
+    fb_strings_len: u32             // +324 fallback string table length
+    valid:          u32             // +328 1 when initialized
+    num_faces:      u32             // +332 number of faces in primary pack (1..16)
+    fb_valid:       u32             // +336 1 when fallback pack attached
+    fb_num_faces:   u32             // +340 number of faces in fallback pack (1..16)
+    arena_pos:      u32             // +344 current mask arena bump cursor
+    arena_cap:      u32             // +348 mask arena byte capacity
+    msdf_cur_face:  u32             // +352 cached decompressed MTSDF chunk face tag (0..31)
+    msdf_cur_cid:   u32             // +356 cached decompressed MTSDF chunk index
+    msdf_cur_len:   u32             // +360 cached decompressed MTSDF chunk raw length
+    hits:           u32             // +364 cache hit counter
+    misses:         u32             // +368 cache miss counter
+    outline_rasts:  u32             // +372 outline rasterization counter
+    msdf_rasts:     u32             // +376 MTSDF evaluation counter
+    resets:         u32             // +380 arena reset counter
+    lru_clock:      u32             // +384 monotonic 4-way LRU timestamp
+    _pad0:          u32             // +388 tail alignment padding
+end
+assert Service.SIZE           == 392
+assert Service.ALIGN          == 8
+assert Service.pack_ptr       == 0
+assert Service.pack_len       == 8
+assert Service.cache_ptr      == 16
+assert Service.cache_cap      == 24
+assert Service.cc_ptr         == 32
+assert Service.fb_pack_ptr    == 40
+assert Service.fb_pack_len    == 48
+assert Service.face_offs      == 56
+assert Service.face_lens      == 120
+assert Service.fb_face_offs   == 184
+assert Service.fb_face_lens   == 248
+assert Service.strings_off    == 312
+assert Service.strings_len    == 316
+assert Service.fb_strings_off == 320
+assert Service.fb_strings_len == 324
+assert Service.valid          == 328
+assert Service.num_faces      == 332
+assert Service.fb_valid       == 336
+assert Service.fb_num_faces   == 340
+assert Service.arena_pos      == 344
+assert Service.arena_cap      == 348
+assert Service.msdf_cur_face  == 352
+assert Service.msdf_cur_cid   == 356
+assert Service.msdf_cur_len   == 360
+assert Service.hits           == 364
+assert Service.misses         == 368
+assert Service.outline_rasts  == 372
+assert Service.msdf_rasts     == 376
+assert Service.resets         == 380
+assert Service.lru_clock      == 384
+
+// Internal pack validation output (144 bytes, align 4)
+struct PackMeta, layout=c
+    face_offs:   u32[16]            // +0   validated face offsets
+    face_lens:   u32[16]            // +64  validated face lengths
+    num_faces:   u32                // +128 face count (1..16)
+    strings_off: u32                // +132 string table offset
+    strings_len: u32                // +136 string table length
+    _pad:        u32                // +140
+end
+assert PackMeta.SIZE        == 144
+assert PackMeta.face_offs   == 0
+assert PackMeta.face_lens   == 64
+assert PackMeta.num_faces   == 128
+assert PackMeta.strings_off == 132
+assert PackMeta.strings_len == 136
 
 // Internal glyph coverage cache slot (32 bytes, power-of-2 for fast shift indexing)
 struct CacheSlot, layout=c
@@ -290,6 +408,46 @@ contract _face_slice
     stack_net 0
 end
 
+contract _crc32c_pack
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.t0, abi.t1, flags
+    stack_max 160
+    stack_net 0
+end
+
+contract _validate_glyphs_outlines
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 192
+    stack_net 0
+end
+
+contract _validate_pack
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 640
+    stack_net 0
+end
+
+contract _resolve_face_in_pack
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+    outputs   abi.ret0, abi.ret1
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.t0, abi.t1, flags
+    stack_max 192
+    stack_net 0
+end
+
+contract _compute_contour_normals_x
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 256
+    stack_net 0
+end
+
 contract _decode_utf8
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0, abi.ret1
@@ -302,7 +460,7 @@ contract _cmap_lookup
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 128
+    stack_max 160
     stack_net 0
 end
 
@@ -310,7 +468,7 @@ contract _kern_lookup
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 128
+    stack_max 192
     stack_net 0
 end
 
@@ -366,7 +524,7 @@ contract _raster_outline_to_slot
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 1312
+    stack_max 1536
     stack_net 0
 end
 
@@ -390,7 +548,7 @@ contract _raster_msdf_to_slot
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 768
+    stack_max 832
     stack_net 0
 end
 
@@ -398,7 +556,7 @@ contract _get_glyph_slot
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 1536
+    stack_max 1792
     stack_net 0
 end
 
@@ -418,7 +576,37 @@ contract init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 256
+    stack_max 896
+    stack_net 0
+end
+
+// set_fallback(service: *Service, fb_pack_ptr: *const u8, fb_pack_len: u64) -> err: u64
+// hydro: function set_fallback(service: *Service, fb_pack_ptr: *const u8, fb_pack_len: u64): u64
+contract set_fallback
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 896
+    stack_net 0
+end
+
+// resolve_face(service: *const Service, role: u32, weight: u32, slant: u32) -> face_idx: u32
+// hydro: function resolve_face(service: *const Service, role: u32, weight: u32, slant: u32): u32
+contract resolve_face
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 320
+    stack_net 0
+end
+
+// face_info(service: *const Service, face_idx: u32, out_info: *FaceInfo) -> err: u64
+// hydro: function face_info(service: *const Service, face_idx: u32, out_info: *FaceInfo): u64
+contract face_info
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   abi.ret0
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
+    stack_max 128
     stack_net 0
 end
 
@@ -438,7 +626,7 @@ contract line_metrics
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 256
+    stack_max 288
     stack_net 0
 end
 
@@ -448,7 +636,7 @@ contract measure_text
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 320
+    stack_max 512
     stack_net 0
 end
 
@@ -458,7 +646,7 @@ contract draw_text
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret1, abi.t0, abi.t1, flags
-    stack_max 1792
+    stack_max 2304
     stack_net 0
 end
 
@@ -507,6 +695,7 @@ _clear_cache_slots:
     end
 
 // _face_slice(arg0=service, arg1=face) -> (ret0=fb, ret1=face_len)
+// Supports primary faces [0..num_faces) and fallback faces [FACE_FALLBACK_BASE .. FACE_FALLBACK_BASE + fb_num_faces).
 _face_slice:
     do
         let svc @ abi.arg0, face @ abi.arg1
@@ -514,12 +703,37 @@ _face_slice:
         let t0 @ abi.t0, t1 @ abi.t1
 
         face:32 := face:32
-        t0:32 = mem32[svc + Service.num_faces]
-        if face >=u t0 then
+        if face >=u FACE_FALLBACK_BASE then
+            t0:32 = mem32[svc + Service.fb_valid]
+            if t0 ~= 0 then
+                t1 := face
+                t1 -= FACE_FALLBACK_BASE
+                t0:32 = mem32[svc + Service.fb_num_faces]
+                if t1 <u t0 then
+                    t0 := svc
+                    t0 += Service.fb_face_offs
+                    face:32 = mem32[t0 + t1 * 4]
+
+                    t0 := svc
+                    t0 += Service.fb_face_lens
+                    t0:32 = mem32[t0 + t1 * 4]
+
+                    t1 = mem64[svc + Service.fb_pack_ptr]
+                    t1 += face
+                    r_fb := t1
+                    r_len := t0
+                    ret
+                end
+            end
             face = 0
+        else
+            t0:32 = mem32[svc + Service.num_faces]
+            if face >=u t0 then
+                face = 0
+            end
         end
 
-        // Load validated face_offs[face] and face_lens[face]
+        // Load validated primary face_offs[face] and face_lens[face]
         t0 := svc
         t0 += Service.face_offs
         t1:32 = mem32[t0 + face * 4]
@@ -533,6 +747,1606 @@ _face_slice:
         face += t1
         r_fb := face
         r_len := t0
+        ret
+    end
+
+// _crc32c_pack(arg0=data, arg1=len) -> ret0=crc32c (Castagnoli 0x82F63B78, bytes [16..20) zeroed)
+_crc32c_pack:
+    do
+        let data_in @ abi.arg0, len_in @ abi.arg1
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(tbl: u8[64]), align 16
+            let tbl_p @ abi.s0, crc @ abi.s1, idx @ abi.s2, poly @ abi.s3
+            let b @ abi.arg2, k @ abi.arg3
+
+            // Build 16-entry nibble CRC32C table on stack (zero rodata required)
+            addr_stack @tbl_p, frame.tbl
+            movi @poly, 0x82F63B78
+            idx = 0
+            while idx <u 16 do
+                crc:32 := idx:32
+                k = 4
+                while k ~= 0 do
+                    t0:32 := crc:32
+                    t0:32 &= 1
+                    crc:32 >>= 1
+                    if t0 ~= 0 then
+                        crc:32 ~= poly:32
+                    end
+                    k -= 1
+                end
+                mem32[tbl_p + idx * 4] = crc:32
+                idx += 1
+            end
+
+            // Stream bytes [0..len_in), substituting 0 for [16..20)
+            movi @crc, 0xFFFFFFFF
+            idx = 0
+            while idx <u len_in do
+                if idx >=u 16 then
+                    if idx <u 20 then
+                        b = 0
+                    else
+                        b = mem8[data_in + idx]
+                    end
+                else
+                    b = mem8[data_in + idx]
+                end
+
+                // Low nibble
+                t0:32 := crc:32
+                t0:32 ~= b:32
+                t0:32 &= 15
+                crc:32 >>= 4
+                t1:32 = mem32[tbl_p + t0 * 4]
+                crc:32 ~= t1:32
+
+                // High nibble
+                b:32 >>= 4
+                t0:32 := crc:32
+                t0:32 ~= b:32
+                t0:32 &= 15
+                crc:32 >>= 4
+                t1:32 = mem32[tbl_p + t0 * 4]
+                crc:32 ~= t1:32
+
+                idx += 1
+            end
+
+            crc:32 = ~crc:32
+            res:32 := crc:32
+        end
+        ret
+    end
+
+// _validate_glyphs_outlines(arg0=fb, arg1=glyphs_off, arg2=outlines_off, arg3=outlines_len, arg4=glyph_count) -> ret0=err
+// Upfront Spec 16 §3.5/§3.6/§5 validation of every GlyphEntry and outline record inside a face.
+_validate_glyphs_outlines:
+    do
+        let fb_in @ abi.arg0, goff_in @ abi.arg1, ooff_in @ abi.arg2, olen_in @ abi.arg3, gcnt_in @ abi.arg4
+        let a0 @ abi.arg0, a1 @ abi.arg1
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(goff: u64, ooff: u64, olen: u64, gcnt: u64, o_abs: u64, ncont: u64, npts: u64, hdr_b: u64), align 16
+            let fb @ abi.s0, g @ abi.s1, ge_off @ abi.s2, rec_off @ abi.s3, rec_len @ abi.s4, acc @ abi.s5
+
+            fb := fb_in
+            mem64[stack + frame.goff] = goff_in
+            mem64[stack + frame.ooff] = ooff_in
+            mem64[stack + frame.olen] = olen_in
+            mem64[stack + frame.gcnt] = gcnt_in
+
+            g = 0
+            while g == g do
+                t0 = mem64[stack + frame.gcnt]
+                if g >=u t0 then
+                    break
+                end
+
+                // ge_off = goff + g * 24
+                ge_off := g
+                t0 := g
+                ge_off <<= 4
+                t0 <<= 3
+                ge_off += t0
+                t0 = mem64[stack + frame.goff]
+                ge_off += t0
+
+                a0 := fb
+                a1 := ge_off
+                a1 += 16
+                invoke math.read_le32_u
+                rec_off := res
+
+                a0 := fb
+                a1 := ge_off
+                a1 += 20
+                invoke math.read_le32_u
+                rec_len := res
+
+                if rec_len == 0 then
+                    if rec_off ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                else
+                    t0 := rec_off
+                    t0 &= 1
+                    if t0 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 = mem64[stack + frame.olen]
+                    if rec_off >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 -= rec_off
+                    if rec_len >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if rec_len <u 4 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+
+                    t0 = mem64[stack + frame.ooff]
+                    t0 += rec_off
+                    mem64[stack + frame.o_abs] = t0
+
+                    // contour_count (+0) in [1, 64], total_points (+2) in [3, 512]
+                    a0 := fb
+                    a1 := t0
+                    invoke math.read_le16_u
+                    if res == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if res >u MAX_CONTOURS then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    mem64[stack + frame.ncont] = res
+
+                    a0 := fb
+                    a1 = mem64[stack + frame.o_abs]
+                    a1 += 2
+                    invoke math.read_le16_u
+                    if res <u 3 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if res >u MAX_PTS then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    mem64[stack + frame.npts] = res
+
+                    // hdr_b = (4 + ncont*2 + 3) & ~3; hdr_b + npts*6 <= rec_len
+                    t0 = mem64[stack + frame.ncont]
+                    t0 <<= 1
+                    t0 += 7
+                    t0 >>= 2
+                    t0 <<= 2
+                    mem64[stack + frame.hdr_b] = t0
+
+                    t1 := res
+                    a0 := res
+                    t1 <<= 2
+                    a0 <<= 1
+                    t1 += a0
+                    t1 += t0
+                    if t1 >u rec_len then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+
+                    // Validate contour_lens[0..ncont-1]: each >= 3, sum == total_points
+                    rec_off = 0                 // c
+                    acc = 0                     // sum_pts
+                    while rec_off == rec_off do
+                        t0 = mem64[stack + frame.ncont]
+                        if rec_off >=u t0 then
+                            break
+                        end
+                        a0 := fb
+                        a1 = mem64[stack + frame.o_abs]
+                        a1 += 4
+                        t1 := rec_off
+                        t1 <<= 1
+                        a1 += t1
+                        invoke math.read_le16_u
+                        if res <u 3 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        acc += res
+                        rec_off += 1
+                    end
+                    t0 = mem64[stack + frame.npts]
+                    if acc ~= t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+
+                    // Validate OutlinePoint on_curve <= 1 and flags == 0
+                    rec_off = mem64[stack + frame.o_abs]
+                    t1 = mem64[stack + frame.hdr_b]
+                    rec_off += t1
+                    rec_off += fb               // raw point cursor
+                    acc = 0
+                    while acc <u t0 do
+                        a0 = mem8[rec_off + 4]
+                        if a0 >u 1 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        a0 = mem8[rec_off + 5]
+                        if a0 ~= 0 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        rec_off += 6
+                        acc += 1
+                    end
+                end
+
+                g += 1
+            end
+
+            res = OK
+        .done:
+        end
+        ret
+    end
+
+// _validate_pack(arg0=pack_ptr, arg1=pack_len, arg2=out_meta) -> ret0=err (OK or ERR_BAD_PACK)
+_validate_pack:
+    do
+        let pack_in @ abi.arg0, plen_in @ abi.arg1, meta_in @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if pack_in == 0 then
+            res = ERR_BAD_PACK
+            ret
+        end
+        if plen_in <u GFNT_FILE_HDR_SIZE then
+            res = ERR_BAD_PACK
+            ret
+        end
+        movi @t0, GFNT_MAX_BYTES
+        if plen_in >u t0 then
+            res = ERR_BAD_PACK
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(pack: u64, plen: u64, meta: u64, nfaces: u64, str_off: u64, str_len: u64, file_prev_end: u64, stored_crc: u64, flags: u64, fi: u64, foff: u64, flen: u64, fb: u64, dir_role: u64, dir_slant: u64, dir_wt: u64, dir_flags: u64, glyph_cnt: u64, kfmt: u64, sec_off: u64, sec_len: u64, sec_end: u64, glyphs_off_loc: u64, prev_end: u64, run_cnt: u64, ri: u64), align 16
+            let pack_r @ abi.s0, fb_r @ abi.s1, flen_r @ abi.s2, fi_r @ abi.s3, tmp_r @ abi.s4, tmp2_r @ abi.s5
+
+            mem64[stack + frame.pack] = pack_in
+            mem64[stack + frame.plen] = plen_in
+            mem64[stack + frame.meta] = meta_in
+            pack_r := pack_in
+
+            // Magic "GFNT" (+0)
+            a0 := pack_r
+            a1 = 0
+            invoke math.read_le32_u
+            movi @t0, GFNT_MAGIC_LE
+            if res ~= t0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // Version == 2 (+4)
+            a0 := pack_r
+            a1 = 4
+            invoke math.read_le16_u
+            if res ~= GFNT_VERSION then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // face_count in 1..MAX_FACES (+6)
+            a0 := pack_r
+            a1 = 6
+            invoke math.read_le16_u
+            if res == 0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+            if res >u MAX_FACES then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+            mem64[stack + frame.nfaces] = res
+
+            // flags (+8): only bit 0 (PACK_FLAG_HAS_CRC) allowed
+            a0 := pack_r
+            a1 = 8
+            invoke math.read_le32_u
+            mem64[stack + frame.flags] = res
+            t0 := res
+            t0 >>= 1
+            if t0 ~= 0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // total_bytes (+12) MUST equal pack_len
+            a0 := pack_r
+            a1 = 12
+            invoke math.read_le32_u
+            t0 = mem64[stack + frame.plen]
+            if res ~= t0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // stored crc32c (+16)
+            a0 := pack_r
+            a1 = 16
+            invoke math.read_le32_u
+            mem64[stack + frame.stored_crc] = res
+
+            // face_dir_off (+20) MUST be 48
+            a0 := pack_r
+            a1 = 20
+            invoke math.read_le32_u
+            if res ~= GFNT_FILE_HDR_SIZE then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // strings_off (+24), strings_len (+28)
+            a0 := pack_r
+            a1 = 24
+            invoke math.read_le32_u
+            mem64[stack + frame.str_off] = res
+            t0 := res
+            t0 &= 3
+            if t0 ~= 0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            a0 := pack_r
+            a1 = 28
+            invoke math.read_le32_u
+            mem64[stack + frame.str_len] = res
+            movi @t0, GFNT_MAX_STRINGS
+            if res >u t0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // Reserved words (+32..+44) MUST be 0
+            fi_r = 32
+            while fi_r <u 48 do
+                a0 := pack_r
+                a1 := fi_r
+                invoke math.read_le32_u
+                if res ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                fi_r += 4
+            end
+
+            // Face directory & strings bounds
+            t0 = mem64[stack + frame.nfaces]
+            t0 <<= 4                // nfaces * 16
+            t0 += GFNT_FILE_HDR_SIZE
+            t1 = mem64[stack + frame.plen]
+            if t0 >u t1 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+            tmp_r = mem64[stack + frame.str_off]
+            if tmp_r <u t0 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+            if tmp_r >u t1 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+            t1 -= tmp_r
+            tmp2_r = mem64[stack + frame.str_len]
+            if tmp2_r >u t1 then
+                res = ERR_BAD_PACK
+                goto .done
+            end
+
+            // File-level monotonic cursor starts after 4-byte-aligned string table
+            t0 := tmp_r
+            t0 += tmp2_r
+            t0 += 3
+            t0 >>= 2
+            t0 <<= 2
+            mem64[stack + frame.file_prev_end] = t0
+
+            // Verify CRC32C if PACK_FLAG_HAS_CRC set
+            t0 = mem64[stack + frame.flags]
+            t0 &= PACK_FLAG_HAS_CRC
+            if t0 ~= 0 then
+                a0 := pack_r
+                a1 = mem64[stack + frame.plen]
+                invoke _crc32c_pack
+                t0 = mem64[stack + frame.stored_crc]
+                if res ~= t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+            end
+
+            // Zero out_meta face arrays
+            a0 = mem64[stack + frame.meta]
+            t0 = 0
+            fi_r = 0
+            while fi_r <u MAX_FACES do
+                t1 := a0
+                t1 += PackMeta.face_offs
+                mem32[t1 + fi_r * 4] = t0:32
+                t1 := a0
+                t1 += PackMeta.face_lens
+                mem32[t1 + fi_r * 4] = t0:32
+                fi_r += 1
+            end
+
+            // Validate each face directory entry & FaceHeader + sections
+            fi_r = 0
+            while fi_r == fi_r do
+                t0 = mem64[stack + frame.nfaces]
+                if fi_r >=u t0 then
+                    break
+                end
+                mem64[stack + frame.fi] = fi_r
+
+                // dir_off = 48 + fi_r * 16
+                tmp2_r := fi_r
+                tmp2_r <<= 4
+                tmp2_r += GFNT_FILE_HDR_SIZE
+
+                a0 := pack_r
+                a1 := tmp2_r
+                invoke math.read_le32_u
+                mem64[stack + frame.foff] = res
+                tmp_r := res
+                t0 := tmp_r
+                t0 &= 3
+                if t0 ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                a0 := pack_r
+                a1 := tmp2_r
+                a1 += 4
+                invoke math.read_le32_u
+                if res <u GFNT_FACE_HDR_SIZE then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                flen_r := res
+                mem64[stack + frame.flen] = flen_r
+
+                t1 = mem64[stack + frame.plen]
+                if tmp_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 -= tmp_r
+                if flen_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // File-level monotonic non-overlapping face check
+                t0 = mem64[stack + frame.file_prev_end]
+                if tmp_r <u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 := tmp_r
+                t0 += flen_r
+                mem64[stack + frame.file_prev_end] = t0
+
+                // dir_role (+8), dir_slant (+9), dir_weight (+10), dir_flags (+12)
+                t0 := pack_r
+                t0 += tmp2_r
+                t1 = mem8[t0 + 8]
+                if t1 >u ROLE_MAX then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.dir_role] = t1
+
+                t1 = mem8[t0 + 9]
+                if t1 >u SLANT_MAX then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.dir_slant] = t1
+
+                a0 := pack_r
+                a1 := tmp2_r
+                a1 += 10
+                invoke math.read_le16_u
+                if res <u 100 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                if res >u 900 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.dir_wt] = res
+
+                a0 := pack_r
+                a1 := tmp2_r
+                a1 += 12
+                invoke math.read_le32_u
+                mem64[stack + frame.dir_flags] = res
+                t0 := res
+                t0 >>= 3
+                if t0 ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // Record face offset & length into out_meta
+                a0 = mem64[stack + frame.meta]
+                t0 := a0
+                t0 += PackMeta.face_offs
+                mem32[t0 + fi_r * 4] = tmp_r:32
+                t0 := a0
+                t0 += PackMeta.face_lens
+                mem32[t0 + fi_r * 4] = flen_r:32
+
+                fb_r := pack_r
+                fb_r += tmp_r
+                mem64[stack + frame.fb] = fb_r
+
+                // Validate FaceHeader string spans against str_len
+                // family: off(+0), len(+4)
+                a0 := fb_r
+                a1 = 0
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 4
+                invoke math.read_le16_u
+                t1 = mem64[stack + frame.str_len]
+                if tmp_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 -= tmp_r
+                if res >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // style: off(+8), len(+6)
+                a0 := fb_r
+                a1 = 8
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 6
+                invoke math.read_le16_u
+                t1 = mem64[stack + frame.str_len]
+                if tmp_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 -= tmp_r
+                if res >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // license: off(+12), len(+16)
+                a0 := fb_r
+                a1 = 12
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 16
+                invoke math.read_le16_u
+                t1 = mem64[stack + frame.str_len]
+                if tmp_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 -= tmp_r
+                if res >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // Mirror checks: role(+18), slant(+19), weight(+20), flags(+46)
+                t0 = mem8[fb_r + 18]
+                t1 = mem64[stack + frame.dir_role]
+                if t0 ~= t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 = mem8[fb_r + 19]
+                t1 = mem64[stack + frame.dir_slant]
+                if t0 ~= t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 20
+                invoke math.read_le16_u
+                t1 = mem64[stack + frame.dir_wt]
+                if res ~= t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 46
+                invoke math.read_le16_u
+                t1 = mem64[stack + frame.dir_flags]
+                if res ~= t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // width_class(+22) <= 2, kern_format(+23) <= 2
+                t0 = mem8[fb_r + 22]
+                if t0 >u WIDTH_MAX then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 = mem8[fb_r + 23]
+                if t0 >u KERN_SORTED_PAIRS then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.kfmt] = t0
+
+                // upem(+24) in [64, 16384]
+                a0 := fb_r
+                a1 = 24
+                invoke math.read_le16_u
+                if res <u GFNT_MIN_UPEM then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                movi @t0, GFNT_MAX_UPEM
+                if res >u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // ascent(+26) > 0, descent(+28) <= 0, line_gap(+30) >= 0, x_height(+32) >= 0, cap_height(+34) >= 0
+                a0 := fb_r
+                a1 = 26
+                invoke math.read_le16_s
+                if res <=s 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 28
+                invoke math.read_le16_s
+                if res >s 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 30
+                invoke math.read_le16_s
+                if res <s 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 32
+                invoke math.read_le16_s
+                if res <s 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                a0 := fb_r
+                a1 = 34
+                invoke math.read_le16_s
+                if res <s 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // glyph_count(+48) in [1, 65535], reserved(+92) == 0
+                a0 := fb_r
+                a1 = 48
+                invoke math.read_le32_u
+                if res == 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                movi @t0, GFNT_MAX_GLYPHS
+                if res >u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.glyph_cnt] = res
+
+                a0 := fb_r
+                a1 = 92
+                invoke math.read_le32_u
+                if res ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // Validate cmap section (+52 off, +56 len) — canonical section 1 (>= FaceHeader.SIZE)
+                t0 = GFNT_FACE_HDR_SIZE
+                mem64[stack + frame.sec_end] = t0
+                a0 := fb_r
+                a1 = 52
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 56
+                invoke math.read_le32_u
+                tmp2_r := res
+                t0 := tmp_r
+                t0 &= 3
+                if t0 ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 = mem64[stack + frame.sec_end]
+                if tmp_r <u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                if tmp2_r <u 260 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                if tmp_r >u flen_r then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 := flen_r
+                t1 -= tmp_r
+                if tmp2_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.sec_off] = tmp_r
+                mem64[stack + frame.sec_len] = tmp2_r
+                t0 := tmp_r
+                t0 += tmp2_r
+                mem64[stack + frame.sec_end] = t0
+
+                // Validate ASCII[128] GIDs < glyph_count
+                t0 = 0
+                mem64[stack + frame.ri] = t0
+                while t0 == t0 do
+                    t0 = mem64[stack + frame.ri]
+                    if t0 >=u 128 then
+                        break
+                    end
+                    a0 := fb_r
+                    a1 := t0
+                    a1 <<= 1
+                    t1 = mem64[stack + frame.sec_off]
+                    a1 += t1
+                    invoke math.read_le16_u
+                    t1 = mem64[stack + frame.glyph_cnt]
+                    if res >=u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 = mem64[stack + frame.ri]
+                    t0 += 1
+                    mem64[stack + frame.ri] = t0
+                end
+
+                // Validate run_count and each CodepointRun
+                a0 := fb_r
+                a1 = mem64[stack + frame.sec_off]
+                a1 += 256
+                invoke math.read_le32_u
+                mem64[stack + frame.run_cnt] = res
+                movi @t0, 0x110000
+                if res >u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                // runs_bytes = run_count * 12
+                t0 := res
+                t0 <<= 3
+                t1 := res
+                t1 <<= 2
+                t0 += t1
+                t1 = mem64[stack + frame.sec_len]
+                t1 -= 260
+                if t0 >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                t0 = 0x80
+                mem64[stack + frame.prev_end] = t0
+                t0 = 0
+                mem64[stack + frame.ri] = t0
+                while t0 == t0 do
+                    t0 = mem64[stack + frame.ri]
+                    t1 = mem64[stack + frame.run_cnt]
+                    if t0 >=u t1 then
+                        break
+                    end
+                    // roff = sec_off + 260 + ri * 12
+                    tmp_r := t0
+                    tmp_r <<= 3
+                    t0 <<= 2
+                    tmp_r += t0
+                    t1 = mem64[stack + frame.sec_off]
+                    tmp_r += t1
+                    tmp_r += 260
+
+                    a0 := fb_r
+                    a1 := tmp_r
+                    invoke math.read_le32_u
+                    tmp2_r := res           // cp_start
+                    t0 = mem64[stack + frame.prev_end]
+                    if tmp2_r <u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+
+                    a0 := fb_r
+                    a1 := tmp_r
+                    a1 += 4
+                    invoke math.read_le32_u
+                    if res == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    movi @t0, 0x110000
+                    if res >u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := tmp2_r
+                    t1 += res               // cp_end
+                    if t1 >u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    mem64[stack + frame.prev_end] = t1
+                    tmp2_r := res           // count
+
+                    a0 := fb_r
+                    a1 := tmp_r
+                    a1 += 8
+                    invoke math.read_le32_u // gid_start
+                    t0 = mem64[stack + frame.glyph_cnt]
+                    if res >=u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 -= res
+                    if tmp2_r >u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+
+                    t0 = mem64[stack + frame.ri]
+                    t0 += 1
+                    mem64[stack + frame.ri] = t0
+                end
+
+                // Validate glyphs section (+60 off, +64 len == glyph_count * 24) — canonical section 2
+                a0 := fb_r
+                a1 = 60
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 64
+                invoke math.read_le32_u
+                tmp2_r := res
+                t0 := tmp_r
+                t0 &= 3
+                if t0 ~= 0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 = mem64[stack + frame.sec_end]
+                if tmp_r <u t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t0 = mem64[stack + frame.glyph_cnt]
+                t1 := t0
+                t0 <<= 4
+                t1 <<= 3
+                t0 += t1                // glyph_cnt * 24
+                if tmp2_r ~= t0 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                if tmp_r >u flen_r then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                t1 := flen_r
+                t1 -= tmp_r
+                if tmp2_r >u t1 then
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+                mem64[stack + frame.glyphs_off_loc] = tmp_r
+                t0 := tmp_r
+                t0 += tmp2_r
+                mem64[stack + frame.sec_end] = t0
+
+                // Validate outlines section (+68 off, +72 len) — canonical section 3 (optional)
+                a0 := fb_r
+                a1 = 68
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 72
+                invoke math.read_le32_u
+                tmp2_r := res
+                if tmp2_r ~= 0 then
+                    t0 := tmp_r
+                    t0 &= 3
+                    if t0 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 = mem64[stack + frame.sec_end]
+                    if tmp_r <u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp_r >u flen_r then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := flen_r
+                    t1 -= tmp_r
+                    if tmp2_r >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 := tmp_r
+                    t0 += tmp2_r
+                    mem64[stack + frame.sec_end] = t0
+                elseif tmp_r ~= 0 then
+                    // When outlines_len == 0, outlines_off MUST be 0
+                    res = ERR_BAD_PACK
+                    goto .done
+                end
+
+                // Upfront validation of every GlyphEntry and outline record (Spec 16 §5)
+                a0 := fb_r
+                a1 = mem64[stack + frame.glyphs_off_loc]
+                a2 := tmp_r
+                a3 := tmp2_r
+                a4 = mem64[stack + frame.glyph_cnt]
+                invoke _validate_glyphs_outlines
+                if res ~= OK then
+                    goto .done
+                end
+
+                // Validate kern section (+76 off, +80 len) — canonical section 4 (optional)
+                a0 := fb_r
+                a1 = 76
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 80
+                invoke math.read_le32_u
+                tmp2_r := res
+                t0 = mem64[stack + frame.kfmt]
+                t1 = mem64[stack + frame.dir_flags]
+                t1 &= FACE_FLAG_HAS_KERN
+                if t0 == KERN_NONE then
+                    if tmp_r ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp2_r ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if t1 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                else
+                    if t1 == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp2_r == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := tmp_r
+                    t1 &= 3
+                    if t1 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 = mem64[stack + frame.sec_end]
+                    if tmp_r <u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp_r >u flen_r then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := flen_r
+                    t1 -= tmp_r
+                    if tmp2_r >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := tmp_r
+                    t1 += tmp2_r
+                    mem64[stack + frame.sec_end] = t1
+                    mem64[stack + frame.sec_off] = tmp_r
+                    mem64[stack + frame.sec_len] = tmp2_r
+
+                    if t0 == KERN_CLASS_MATRIX then
+                        if tmp2_r <u 8 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        // nL (+0), nR (+2), reserved (+4)
+                        a0 := fb_r
+                        a1 := tmp_r
+                        invoke math.read_le16_u
+                        if res == 0 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        if res >u GFNT_MAX_KERN_CLS then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        mem64[stack + frame.ri] = res   // nL
+
+                        a0 := fb_r
+                        a1 := tmp_r
+                        a1 += 2
+                        invoke math.read_le16_u
+                        if res == 0 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        if res >u GFNT_MAX_KERN_CLS then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        mem64[stack + frame.run_cnt] = res // nR
+
+                        a0 := fb_r
+                        a1 := tmp_r
+                        a1 += 4
+                        invoke math.read_le32_u
+                        if res ~= 0 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+
+                        // needed = 8 + 2*align4(glyph_cnt) + align4(nL*nR*2)
+                        t0 = mem64[stack + frame.glyph_cnt]
+                        t0 += 3
+                        t0 >>= 2
+                        t0 <<= 3            // 2 * cls_stride
+                        t0 += 8
+                        t1 = mem64[stack + frame.ri]
+                        a0 = mem64[stack + frame.run_cnt]
+                        t1 *= a0
+                        t1 <<= 1
+                        t1 += 3
+                        t1 >>= 2
+                        t1 <<= 2
+                        t0 += t1
+                        if t0 >u tmp2_r then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                    else
+                        // KERN_SORTED_PAIRS: pair_count (+0), pairs[pair_count] (8 B each)
+                        if tmp2_r <u 4 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        a0 := fb_r
+                        a1 := tmp_r
+                        invoke math.read_le32_u
+                        movi @t0, 8388608
+                        if res >u t0 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                        t0 := res
+                        t0 <<= 3
+                        t1 := tmp2_r
+                        t1 -= 4
+                        if t0 >u t1 then
+                            res = ERR_BAD_PACK
+                            goto .done
+                        end
+                    end
+                end
+
+                // Validate optional msdf section (+84 off, +88 len)
+                a0 := fb_r
+                a1 = 84
+                invoke math.read_le32_u
+                tmp_r := res
+                a0 := fb_r
+                a1 = 88
+                invoke math.read_le32_u
+                tmp2_r := res
+                t1 = mem64[stack + frame.dir_flags]
+                t1 &= FACE_FLAG_HAS_MSDF
+                if tmp2_r == 0 then
+                    if tmp_r ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if t1 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    a0 := fb_r
+                    a1 = 42
+                    invoke math.read_le16_u
+                    if res ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    a0 := fb_r
+                    a1 = 44
+                    invoke math.read_le16_u
+                    if res ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                else
+                    if t1 == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 := tmp_r
+                    t0 &= 3
+                    if t0 ~= 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 = mem64[stack + frame.sec_end]
+                    if tmp_r <u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp2_r <u 8 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    if tmp_r >u flen_r then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t1 := flen_r
+                    t1 -= tmp_r
+                    if tmp2_r >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    a0 := fb_r
+                    a1 = 42
+                    invoke math.read_le16_u
+                    if res == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    a0 := fb_r
+                    a1 = 44
+                    invoke math.read_le16_u
+                    if res == 0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    // Validate msdf header: nchunks (+0), desc_count (+4), 8 + (desc_count + nchunks) * 12 <= msdf_len
+                    a0 := fb_r
+                    a1 := tmp_r
+                    invoke math.read_le32_u
+                    mem64[stack + frame.ri] = res       // nchunks
+                    a0 := fb_r
+                    a1 := tmp_r
+                    a1 += 4
+                    invoke math.read_le32_u             // desc_count
+                    t0 = mem64[stack + frame.glyph_cnt]
+                    if res >u t0 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 = mem64[stack + frame.ri]
+                    movi @t1, 65535
+                    if t0 >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                    t0 += res
+                    t1 := t0
+                    t0 <<= 3
+                    t1 <<= 2
+                    t0 += t1
+                    t1 := tmp2_r
+                    t1 -= 8
+                    if t0 >u t1 then
+                        res = ERR_BAD_PACK
+                        goto .done
+                    end
+                end
+
+                fi_r = mem64[stack + frame.fi]
+                fi_r += 1
+            end
+
+            // Populate remaining out_meta fields
+            a0 = mem64[stack + frame.meta]
+            t0 = mem64[stack + frame.nfaces]
+            mem32[a0 + PackMeta.num_faces] = t0:32
+            t0 = mem64[stack + frame.str_off]
+            mem32[a0 + PackMeta.strings_off] = t0:32
+            t0 = mem64[stack + frame.str_len]
+            mem32[a0 + PackMeta.strings_len] = t0:32
+            res = OK
+        .done:
+        end
+        ret
+    end
+
+// _resolve_face_in_pack(arg0=pack_ptr, arg1=face_offs_ptr, arg2=num_faces, arg3=role, arg4=weight, arg5=slant) -> (ret0=face_idx, ret1=best_pen)
+// Spec 16 §4 deterministic nearest-weight face matching.
+// Penalty tiers: role mismatch = 0x10000000, slant upright fallback = 0x01000000, other slant = 0x02000000, + |f_weight - weight|.
+_resolve_face_in_pack:
+    do
+        let pack_in @ abi.arg0, offs_in @ abi.arg1, nfaces_in @ abi.arg2
+        let role_in @ abi.arg3, wt_in @ abi.arg4, slant_in @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1
+        let res @ abi.ret0, r_pen @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        nfaces_in:32 := nfaces_in:32
+        if nfaces_in == 0 then
+            movi @res, 0xFFFFFFFF
+            r_pen = 0
+            r_pen = ~r_pen
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(pack: u64, offs: u64, nfaces: u64, role: u64, wt: u64, slant: u64), align 16
+            let fi @ abi.s0, best_idx @ abi.s1, best_pen @ abi.s2, fb @ abi.s3, pen @ abi.s4, fwt @ abi.s5
+
+            mem64[stack + frame.pack] = pack_in
+            mem64[stack + frame.offs] = offs_in
+            mem64[stack + frame.nfaces] = nfaces_in
+            role_in:32 := role_in:32
+            wt_in:32 := wt_in:32
+            slant_in:32 := slant_in:32
+            mem64[stack + frame.role] = role_in
+            mem64[stack + frame.wt] = wt_in
+            mem64[stack + frame.slant] = slant_in
+
+            best_idx = 0
+            best_pen = 0
+            best_pen = ~best_pen
+            fi = 0
+            while fi == fi do
+                t0 = mem64[stack + frame.nfaces]
+                if fi >=u t0 then
+                    break
+                end
+                t1 = mem64[stack + frame.offs]
+                t0:32 = mem32[t1 + fi * 4]
+                fb = mem64[stack + frame.pack]
+                fb += t0
+
+                // f_role (+18), f_slant (+19), f_weight (+20)
+                t0 = mem8[fb + 18]
+                t1 = mem64[stack + frame.role]
+                if t0 == t1 then
+                    pen = 0
+                else
+                    movi @pen, 0x10000000
+                end
+
+                t0 = mem8[fb + 19]
+                t1 = mem64[stack + frame.slant]
+                if t0 ~= t1 then
+                    if t0 == SLANT_UPRIGHT then
+                        movi @t1, 0x01000000
+                    else
+                        movi @t1, 0x02000000
+                    end
+                    pen += t1
+                end
+
+                a0 := fb
+                a1 = 20
+                invoke math.read_le16_u
+                fwt := res
+                t1 = mem64[stack + frame.wt]
+                if fwt >=u t1 then
+                    fwt -= t1
+                else
+                    t1 -= fwt
+                    fwt := t1
+                end
+                // Clamp weight delta to 0xFFFFFF so it never crosses slant/role penalty tiers
+                movi @t0, 0x00FFFFFF
+                if fwt >u t0 then
+                    fwt := t0
+                end
+                pen += fwt
+
+                if pen <u best_pen then
+                    best_pen := pen
+                    best_idx := fi
+                end
+                fi += 1
+            end
+            res := best_idx
+            r_pen := best_pen
+        end
+        ret
+    end
+
+// _compute_contour_normals_x(arg0=pts_raw_ptr, arg1=c_start, arg2=clen, arg3=out_nx_ptr)
+// Computes miter-clamped Q14 outward X normals (TrueType CW outer winding: outward = (-dy, dx))
+// on-the-fly for a single contour [c_start .. c_start + clen - 1] into i32 out_nx_ptr[c_start + i].
+_compute_contour_normals_x:
+    do
+        let pts_in @ abi.arg0, cstart_in @ abi.arg1, clen_in @ abi.arg2, out_in @ abi.arg3
+        let a0 @ abi.arg0, a1 @ abi.arg1
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if clen_in <u 3 then
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(pts: u64, cstart: u64, clen: u64, out_nx: u64, idx: u64, l0: u64, n0x: u64, n0y: u64, n1x: u64, n1y: u64, bx: u64, by: u64, ux: u64, uy: u64), align 16
+            let cur_x @ abi.s0, cur_y @ abi.s1, ddx @ abi.s2, ddy @ abi.s3, px @ abi.s4, py @ abi.s5
+
+            mem64[stack + frame.pts] = pts_in
+            mem64[stack + frame.cstart] = cstart_in
+            mem64[stack + frame.clen] = clen_in
+            mem64[stack + frame.out_nx] = out_in
+            t0 = 0
+            mem64[stack + frame.idx] = t0
+
+            while t0 == t0 do
+                t0 = mem64[stack + frame.idx]
+                t1 = mem64[stack + frame.clen]
+                if t0 >=u t1 then
+                    break
+                end
+
+                // Read cur point at (cstart + idx) * 6
+                a1 = mem64[stack + frame.cstart]
+                a1 += t0
+                t1 := a1
+                a1 <<= 2
+                t1 <<= 1
+                a1 += t1
+                a0 = mem64[stack + frame.pts]
+                invoke math.read_le16_s
+                cur_x := res
+                a0 = mem64[stack + frame.pts]
+                a1 += 2
+                invoke math.read_le16_s
+                cur_y := res
+
+                // prev = (idx == 0 ? clen - 1 : idx - 1)
+                t0 = mem64[stack + frame.idx]
+                if t0 == 0 then
+                    t0 = mem64[stack + frame.clen]
+                end
+                t0 -= 1
+                a1 = mem64[stack + frame.cstart]
+                a1 += t0
+                t1 := a1
+                a1 <<= 2
+                t1 <<= 1
+                a1 += t1
+                a0 = mem64[stack + frame.pts]
+                invoke math.read_le16_s
+                px := res
+                a0 = mem64[stack + frame.pts]
+                a1 += 2
+                invoke math.read_le16_s
+                py := res
+
+                // Edge 0: (ddx, ddy) = cur - prev; outward normal n0 = (-ddy, ddx) / l0
+                ddx := cur_x
+                ddx -= px
+                ddy := cur_y
+                ddy -= py
+                t0 := ddx
+                t0 *= ddx
+                t1 := ddy
+                t1 *= ddy
+                a0 := t0
+                a0 += t1
+                invoke math.isqrt_64
+                mem64[stack + frame.l0] = res
+                if res ~= 0 then
+                    a1 := res
+                    a0 := ddy
+                    a0 = -a0
+                    a0 <<= 14
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.n0x] = res
+                    a0 := ddx
+                    a0 <<= 14
+                    a1 = mem64[stack + frame.l0]
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.n0y] = res
+                else
+                    t0 = 0
+                    mem64[stack + frame.n0x] = t0
+                    mem64[stack + frame.n0y] = t0
+                end
+
+                // next = (idx + 1 == clen ? 0 : idx + 1)
+                t0 = mem64[stack + frame.idx]
+                t0 += 1
+                t1 = mem64[stack + frame.clen]
+                if t0 >=u t1 then
+                    t0 = 0
+                end
+                a1 = mem64[stack + frame.cstart]
+                a1 += t0
+                t1 := a1
+                a1 <<= 2
+                t1 <<= 1
+                a1 += t1
+                a0 = mem64[stack + frame.pts]
+                invoke math.read_le16_s
+                px := res
+                a0 = mem64[stack + frame.pts]
+                a1 += 2
+                invoke math.read_le16_s
+                py := res
+
+                // Edge 1: (ddx, ddy) = next - cur; outward normal n1 = (-ddy, ddx) / l1
+                ddx := px
+                ddx -= cur_x
+                ddy := py
+                ddy -= cur_y
+                t0 := ddx
+                t0 *= ddx
+                t1 := ddy
+                t1 *= ddy
+                a0 := t0
+                a0 += t1
+                invoke math.isqrt_64
+                if res ~= 0 then
+                    px := res               // l1
+                    a0 := ddy
+                    a0 = -a0
+                    a0 <<= 14
+                    a1 := px
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.n1x] = res
+                    a0 := ddx
+                    a0 <<= 14
+                    a1 := px
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.n1y] = res
+                else
+                    t0 = 0
+                    mem64[stack + frame.n1x] = t0
+                    mem64[stack + frame.n1y] = t0
+                end
+
+                // Bisector b = n0 + n1; bl = isqrt(bx^2 + by^2)
+                ddx = mem64[stack + frame.n0x]
+                t0 = mem64[stack + frame.n1x]
+                ddx += t0
+                mem64[stack + frame.bx] = ddx
+
+                ddy = mem64[stack + frame.n0y]
+                t0 = mem64[stack + frame.n1y]
+                ddy += t0
+                mem64[stack + frame.by] = ddy
+
+                t0 := ddx
+                t0 *= ddx
+                t1 := ddy
+                t1 *= ddy
+                a0 := t0
+                a0 += t1
+                invoke math.isqrt_64
+                if res ~= 0 then
+                    px := res               // bl
+                    a0 = mem64[stack + frame.bx]
+                    a0 <<= 14
+                    a1 := px
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.ux] = res
+
+                    a0 = mem64[stack + frame.by]
+                    a0 <<= 14
+                    a1 := px
+                    invoke math.divide_signed_64
+                    mem64[stack + frame.uy] = res
+
+                    t0 = mem64[stack + frame.l0]
+                    if t0 ~= 0 then
+                        // dot_q14 = (ux * n0x + uy * n0y) >>> 14, clamped to [11703, 16384] (miter <= 1.4x)
+                        t0 = mem64[stack + frame.ux]
+                        t1 = mem64[stack + frame.n0x]
+                        t0 *= t1
+                        a0 = mem64[stack + frame.uy]
+                        t1 = mem64[stack + frame.n0y]
+                        a0 *= t1
+                        t0 += a0
+                        t0 >>>= 14
+                        movi @t1, 11703
+                        if t0 <s t1 then
+                            t0 := t1
+                        end
+                        movi @t1, 16384
+                        if t0 >s t1 then
+                            t0 := t1
+                        end
+                        a0 = mem64[stack + frame.ux]
+                        a0 <<= 14
+                        a1 := t0
+                        invoke math.divide_signed_64
+                    else
+                        res = mem64[stack + frame.ux]
+                    end
+                else
+                    res = mem64[stack + frame.n0x]
+                end
+
+                // Clamp nx_q14 to [-24000, 24000]
+                movi @t0, 24000
+                if res >s t0 then
+                    res := t0
+                end
+                movi @t0, -24000
+                if res <s t0 then
+                    res := t0
+                end
+
+                t0 = mem64[stack + frame.cstart]
+                t1 = mem64[stack + frame.idx]
+                t0 += t1
+                a1 = mem64[stack + frame.out_nx]
+                mem32[a1 + t0 * 4] = res:32
+
+                t1 += 1
+                mem64[stack + frame.idx] = t1
+            end
+        end
         ret
     end
 
@@ -670,31 +2484,33 @@ _decode_utf8:
         ret
     end
 
-// _cmap_lookup(arg0=fb, arg1=cp) -> ret0=pgid (clamped < num_g, else 0)
+// _cmap_lookup(arg0=fb, arg1=cp) -> ret0=pgid (clamped < glyph_count, else 0)
+// GFNT v2 Spec 16 §3.4: O(1) ascii[128] + O(log R) sorted CodepointRun[run_count]
 _cmap_lookup:
     do
         let fb_in @ abi.arg0, cp_in @ abi.arg1
         let a0 @ abi.arg0, a1 @ abi.arg1, mid @ abi.arg2
         let res @ abi.ret0
-        let t0 @ abi.t0
+        let t0 @ abi.t0, t1 @ abi.t1
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(cp_start: u64, roff: u64), align 16
             let fb @ abi.s0, cp @ abi.s1, cmap_off @ abi.s2, num_g @ abi.s3, lo @ abi.s4, hi @ abi.s5
 
             fb := fb_in
             cp:32 := cp_in:32
 
+            // glyph_count (+48, u32) and cmap_off (+52, u32)
             a0 := fb
-            a1 = 20
-            invoke math.read_le16_u
+            a1 = 48
+            invoke math.read_le32_u
             num_g := res
 
             a0 := fb
-            a1 = 32
+            a1 = 52
             invoke math.read_le32_u
             cmap_off := res
 
-            if cp <u 256 then
+            if cp <u 128 then
                 a0 := fb
                 a1 := cp
                 a1 <<= 1
@@ -706,11 +2522,11 @@ _cmap_lookup:
                 goto .done
             end
 
-            // Extended sorted table: u16 ext_cnt at cmap_off+512, entries {u32 cp, u16 pgid, u16 pad} at cmap_off+516
+            // Non-ASCII: u32 run_count at cmap_off+256, CodepointRun[run_count] (12 B each) at cmap_off+260
             a0 := fb
             a1 := cmap_off
-            a1 += 512
-            invoke math.read_le16_u
+            a1 += 256
+            invoke math.read_le32_u
             if res == 0 then
                 res = 0
                 goto .done
@@ -718,35 +2534,53 @@ _cmap_lookup:
 
             lo = 0
             hi := res
-            hi -= 1
-            cmap_off += 516
+            cmap_off += 260
 
-            while lo <=s hi do
-                mid := lo
-                mid += hi
-                mid >>>= 1
+            while lo <u hi do
+                mid := hi
+                mid -= lo
+                mid >>= 1
+                mid += lo
+                // roff = cmap_off + mid * 12
+                t0 := mid
+                t0 <<= 3
+                t1 := mid
+                t1 <<= 2
+                t0 += t1
+                t0 += cmap_off
+                mem64[stack + frame.roff] = t0
+
                 a0 := fb
-                a1 := mid
-                a1 <<= 3
-                a1 += cmap_off
+                a1 := t0
                 invoke math.read_le32_u
-                if cp == res then
-                    a0 := fb
-                    a1 := mid
-                    a1 <<= 3
-                    a1 += cmap_off
-                    a1 += 4
-                    invoke math.read_le16_u
-                    if res >=u num_g then
-                        res = 0
-                    end
-                    goto .done
-                elseif cp <u res then
+                mem64[stack + frame.cp_start] = res
+                if cp <u res then
                     hi := mid
-                    hi -= 1
                 else
-                    lo := mid
-                    lo += 1
+                    a0 := fb
+                    a1 = mem64[stack + frame.roff]
+                    a1 += 4
+                    invoke math.read_le32_u
+                    t0 = mem64[stack + frame.cp_start]
+                    t0 += res               // cp_start + count
+                    if cp >=u t0 then
+                        lo := mid
+                        lo += 1
+                    else
+                        // Found! gid = gid_start + (cp - cp_start)
+                        a0 := fb
+                        a1 = mem64[stack + frame.roff]
+                        a1 += 8
+                        invoke math.read_le32_u
+                        t0 = mem64[stack + frame.cp_start]
+                        t1 := cp
+                        t1 -= t0
+                        res += t1
+                        if res >=u num_g then
+                            res = 0
+                        end
+                        goto .done
+                    end
                 end
             end
 
@@ -757,23 +2591,41 @@ _cmap_lookup:
     end
 
 // _kern_lookup(arg0=fb, arg1=g1, arg2=g2) -> ret0=kern_fu (sign-extended i64)
+// GFNT v2 Spec 16 §3.7: KERN_NONE (0), KERN_CLASS_MATRIX (1), KERN_SORTED_PAIRS (2)
 _kern_lookup:
     do
         let fb_in @ abi.arg0, g1_in @ abi.arg1, g2_in @ abi.arg2
-        let a0 @ abi.arg0, a1 @ abi.arg1
+        let a0 @ abi.arg0, a1 @ abi.arg1, mid @ abi.arg2
         let res @ abi.ret0
         let t0 @ abi.t0, t1 @ abi.t1
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, align 16
-            let fb @ abi.s0, g1 @ abi.s1, g2 @ abi.s2, num_g @ abi.s3, nL @ abi.s4, nR @ abi.s5
+        // Fast check kern_format (+23) before saving frame!
+        t0 = mem8[fb_in + 23]
+        if t0 == KERN_NONE then
+            res = 0
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(kfmt: u64, kern_off: u64, target: u64, poff: u64), align 16
+            let fb @ abi.s0, g1 @ abi.s1, g2 @ abi.s2, num_g @ abi.s3, r_s4 @ abi.s4, r_s5 @ abi.s5
 
             fb := fb_in
             g1:32 := g1_in:32
             g2:32 := g2_in:32
+            mem64[stack + frame.kfmt] = t0
+
+            // Check kern_len (+80) > 0 and glyph bounds (+48)
+            a0 := fb
+            a1 = 80
+            invoke math.read_le32_u
+            if res == 0 then
+                res = 0
+                goto .done
+            end
 
             a0 := fb
-            a1 = 20
-            invoke math.read_le16_u
+            a1 = 48
+            invoke math.read_le32_u
             num_g := res
             if g1 >=u num_g then
                 res = 0
@@ -785,64 +2637,134 @@ _kern_lookup:
             end
 
             a0 := fb
-            a1 = 26
-            invoke math.read_le16_u
-            nL := res
-            if nL <=u 1 then
-                res = 0
-                goto .done
-            end
-
-            a0 := fb
-            a1 = 28
-            invoke math.read_le16_u
-            nR := res
-            if nR <=u 1 then
-                res = 0
-                goto .done
-            end
-
-            a0 := fb
-            a1 = 40
+            a1 = 76
             invoke math.read_le32_u
-            // Save kern_off in a2 before touching a0 (a0 overlaps res on aapcs64)
-            t1 := res
-            // c_stride = (num_g + 3) & ~3
-            t0 := num_g
-            t0 += 3
-            t0 >>= 2
-            t0 <<= 2
+            mem64[stack + frame.kern_off] = res
 
-            // cL = fb[kern_off + g1], cR = fb[kern_off + c_stride + g2]
-            a1 := fb
-            a1 += t1
-            a0 := a1
-            a0 += g1
-            g1 = mem8[a0]
-            if g1 >=u nL then
-                res = 0
+            t0 = mem64[stack + frame.kfmt]
+            if t0 == KERN_CLASS_MATRIX then
+                // Header (8 B): u16 nL (+0), u16 nR (+2), u32 reserved (+4)
+                a1 := res
+                a0 := fb
+                invoke math.read_le16_u
+                r_s4 := res                 // nL
+                if r_s4 == 0 then
+                    res = 0
+                    goto .done
+                end
+
+                a0 := fb
+                a1 = mem64[stack + frame.kern_off]
+                a1 += 2
+                invoke math.read_le16_u
+                r_s5 := res                 // nR
+                if r_s5 == 0 then
+                    res = 0
+                    goto .done
+                end
+
+                // cls_stride = (num_g + 3) & ~3
+                t0 := num_g
+                t0 += 3
+                t0 >>= 2
+                t0 <<= 2
+
+                // cL = fb[kern_off + 8 + g1], cR = fb[kern_off + 8 + cls_stride + g2]
+                t1 = mem64[stack + frame.kern_off]
+                a1 := fb
+                a1 += t1
+                a1 += 8
+                a0 := a1
+                a0 += g1
+                g1 = mem8[a0]
+                if g1 >=u r_s4 then
+                    res = 0
+                    goto .done
+                end
+
+                a0 := a1
+                a0 += t0
+                a0 += g2
+                g2 = mem8[a0]
+                if g2 >=u r_s5 then
+                    res = 0
+                    goto .done
+                end
+
+                // mat_off = kern_off + 8 + 2 * cls_stride + (cL * nR + cR) * 2
+                a1 := g1
+                a1 *= r_s5
+                a1 += g2
+                a1 <<= 1
+                a1 += t1
+                a1 += 8
+                t0 <<= 1
+                a1 += t0
+                a0 := fb
+                invoke math.read_le16_s
                 goto .done
+            elseif t0 == KERN_SORTED_PAIRS then
+                // Header (4 B): u32 pair_count (+0); KernPair[pair_count] (8 B each) at +4
+                a1 := res
+                a0 := fb
+                invoke math.read_le32_u
+                if res == 0 then
+                    res = 0
+                    goto .done
+                end
+
+                // target = (g1 << 16) | g2
+                t0 := g1
+                t0 <<= 16
+                t0 |= g2
+                mem64[stack + frame.target] = t0
+
+                r_s4 = 0                    // lo
+                r_s5 := res                 // hi = pair_count
+                t1 = mem64[stack + frame.kern_off]
+                t1 += 4
+                mem64[stack + frame.kern_off] = t1
+
+                while r_s4 <u r_s5 do
+                    mid := r_s5
+                    mid -= r_s4
+                    mid >>= 1
+                    mid += r_s4
+                    // poff = pairs_base + mid * 8
+                    t0 := mid
+                    t0 <<= 3
+                    t1 = mem64[stack + frame.kern_off]
+                    t0 += t1
+                    mem64[stack + frame.poff] = t0
+
+                    a0 := fb
+                    a1 := t0
+                    invoke math.read_le16_u
+                    g1 := res               // lg
+                    a0 := fb
+                    a1 = mem64[stack + frame.poff]
+                    a1 += 2
+                    invoke math.read_le16_u // rg
+                    g1 <<= 16
+                    g1 |= res               // key = (lg << 16) | rg
+
+                    t0 = mem64[stack + frame.target]
+                    if t0 <u g1 then
+                        r_s5 := mid
+                    elseif t0 >u g1 then
+                        r_s4 := mid
+                        r_s4 += 1
+                    else
+                        a0 := fb
+                        a1 = mem64[stack + frame.poff]
+                        a1 += 4
+                        invoke math.read_le16_s
+                        goto .done
+                    end
+                end
             end
 
-            a0 := a1
-            a0 += t0
-            a0 += g2
-            g2 = mem8[a0]
-            if g2 >=u nR then
-                res = 0
-                goto .done
-            end
-
-            // mat_off = kern_off + 2 * c_stride + ((cL * nR + cR) * 2)
-            a1 := g1
-            a1 *= nR
-            a1 += g2
-            a1 <<= 1
-            a1 += t1
-            t0 <<= 1
-            a1 += t0
-            a0 := fb
-            invoke math.read_le16_s
+            res = 0
         .done:
         end
         ret
@@ -1414,34 +3336,39 @@ _area_emit_quad:
                 wt2 := k
                 wt2 *= k
 
-                // nx = (wt0*x0 + wt1*cx + wt2*x1 + half_n2) / n2
-                a0 = mem64[stack + frame.x0]
-                a0 *= wt0
-                t0 = mem64[stack + frame.cx]
-                t0 *= wt1
-                a0 += t0
+                // Shift-invariant exact evaluation (guarantees bit-identical multi-band striping!):
+                // nx = x0 + (wt1*(cx - x0) + wt2*(x1 - x0) + half_n2) / n2
+                t1 = mem64[stack + frame.x0]
+                a0 = mem64[stack + frame.cx]
+                a0 -= t1
+                a0 *= wt1
                 t0 = mem64[stack + frame.x1]
+                t0 -= t1
                 t0 *= wt2
                 a0 += t0
                 t0 = mem64[stack + frame.half_n2]
                 a0 += t0
                 a1 = mem64[stack + frame.n2]
                 invoke math.divide_signed_64
+                t1 = mem64[stack + frame.x0]
+                res += t1
                 mem64[stack + frame.nx] = res
 
-                // ny = (wt0*y0 + wt1*cy + wt2*y1 + half_n2) / n2
-                a0 = mem64[stack + frame.y0]
-                a0 *= wt0
-                t0 = mem64[stack + frame.cy]
-                t0 *= wt1
-                a0 += t0
+                // ny = y0 + (wt1*(cy - y0) + wt2*(y1 - y0) + half_n2) / n2
+                t1 = mem64[stack + frame.y0]
+                a0 = mem64[stack + frame.cy]
+                a0 -= t1
+                a0 *= wt1
                 t0 = mem64[stack + frame.y1]
+                t0 -= t1
                 t0 *= wt2
                 a0 += t0
                 t0 = mem64[stack + frame.half_n2]
                 a0 += t0
                 a1 = mem64[stack + frame.n2]
                 invoke math.divide_signed_64
+                t1 = mem64[stack + frame.y0]
+                res += t1
 
                 a4 := res
                 a0 = mem64[stack + frame.grid]
@@ -1516,7 +3443,7 @@ _raster_outline_to_slot:
         let res @ abi.ret0
         let t0 @ abi.t0, t1 @ abi.t1
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(zones: u8[32], grid: u8[24], hs0_fu: u8[12], hs1_fu: u8[12], hs0p: u8[12], hs1p: u8[12], svc: u64, req: u64, slot: u64, fb: u64, face_len: u64, out_base: u64, ncont: u64, npts: u64, nhst: u64, s16: u64, do_hint: u64, hs_cnt: u64, dark_q6: u64, phase_q6: u64, mode: u64, pts_x: u64, pts_y: u64, sub_row: u64, end_pts_off: u64, verts_off: u64, flg_off: u64, min_x: u64, max_x: u64, min_y: u64, max_y: u64, px0: u64, py_top: u64, out_w: u64, out_h: u64, cols: u64, stride_b: u64, mask_off: u64, mask_aligned: u64, area_buf: u64, cover_buf: u64, ci: u64, c_start: u64, c_end: u64, st_x: u64, st_y: u64, ox_p: u64, oy_p: u64, has_off: u64, lim: u64, dst_mask: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(zones: u8[32], grid: u8[24], svc: u64, req: u64, slot: u64, fb: u64, face_len: u64, ge_off: u64, out_base: u64, ncont: u64, npts: u64, clens_off: u64, pts_raw_off: u64, s16: u64, do_hint: u64, hs_active: u64, hs0_fu: u64, hs1_fu: u64, hs0p: u64, hs1p: u64, dark_q6: u64, phase_q6: u64, mode: u64, pts_x: u64, pts_y: u64, nx_buf: u64, sub_row: u64, pts_oc: u64, min_x: u64, max_x: u64, min_y: u64, max_y: u64, px0: u64, py_top: u64, out_w: u64, out_h: u64, cols: u64, stride_b: u64, mask_off: u64, mask_aligned: u64, band_h: u64, band_y: u64, cur_h: u64, area_buf: u64, cover_buf: u64, ci: u64, c_start: u64, c_end: u64, st_x: u64, st_y: u64, ox_p: u64, oy_p: u64, has_off: u64, lim: u64, dst_mask: u64), align 16
             let r_idx @ abi.s0, r_x @ abi.s1, r_y @ abi.s2, r_acc @ abi.s3, r_p0 @ abi.s4, r_p1 @ abi.s5
 
             mem64[stack + frame.svc] = svc_in
@@ -1530,21 +3457,25 @@ _raster_outline_to_slot:
             t0:32 = mem32[req_in + RastRequest.mode]
             mem64[stack + frame.mode] = t0
 
-            // Read metrics_off + pgid * 32 + 12 (outline_rel)
+            // ge_off = glyphs_off (+60) + pgid * 24
             a0 := r_p0
-            a1 = 36
+            a1 = 60
             invoke math.read_le32_u
             a1 := res
             t1 = mem64[stack + frame.req]
             t0:32 = mem32[t1 + RastRequest.pgid]
-            t0 <<= 5
+            r_x := t0
+            t0 <<= 4
+            r_x <<= 3
+            t0 += r_x
             a1 += t0
-            a1 += 12
-            a0 := r_p0
-            invoke math.read_le32_u
+            mem64[stack + frame.ge_off] = a1
 
-            movi @t0, 0xFFFFFFFF
-            if res == t0 then
+            // Read GlyphEntry.outline_len (+20) and outline_off (+16)
+            a0 := r_p0
+            a1 += 20
+            invoke math.read_le32_u
+            if res == 0 then
                 // Empty glyph (e.g. space)
                 a0 = mem64[stack + frame.slot]
                 t0 = 0
@@ -1558,104 +3489,117 @@ _raster_outline_to_slot:
                 res = 1
                 goto .done
             end
-            r_p1 := res
+            r_x := res                      // outline_len
 
-            // out_base = outline_off + outline_rel (bounds-checked against face_len!)
             a0 := r_p0
-            a1 = 44
+            a1 = mem64[stack + frame.ge_off]
+            a1 += 16
             invoke math.read_le32_u
-            res += r_p1
-            mem64[stack + frame.out_base] = res
-            t0 := res
-            t0 += 8
-            t1 = mem64[stack + frame.face_len]
-            if t0 >u t1 then
+            r_p1 := res                     // outline_off
+
+            // Bounds-check against FaceHeader.outlines_off (+68) and outlines_len (+72)
+            a0 := r_p0
+            a1 = 72
+            invoke math.read_le32_u
+            if r_p1 >u res then
+                res = 0
+                goto .done
+            end
+            res -= r_p1
+            if r_x >u res then
+                res = 0
+                goto .done
+            end
+            if r_x <u 4 then
                 res = 0
                 goto .done
             end
 
-            // Read ncont, npts, nhst
+            a0 := r_p0
+            a1 = 68
+            invoke math.read_le32_u
+            res += r_p1
+            mem64[stack + frame.out_base] = res
+
+            // Read ncont (+0) and npts (+2)
             a1 := res
             a0 := r_p0
             invoke math.read_le16_u
             mem64[stack + frame.ncont] = res
+            if res == 0 then
+                res = 0
+                goto .done
+            end
+            if res >u MAX_CONTOURS then
+                res = 0
+                goto .done
+            end
+            r_idx := res                    // ncont
 
             a0 := r_p0
             a1 = mem64[stack + frame.out_base]
             a1 += 2
             invoke math.read_le16_u
             mem64[stack + frame.npts] = res
-
-            a0 := r_p0
-            a1 = mem64[stack + frame.out_base]
-            a1 += 4
-            invoke math.read_le16_u
-            t0 := res
-            if t0 >u 3 then
-                t0 = 3
-            end
-            mem64[stack + frame.nhst] = t0
-
-            // Validate full outline record fits inside face_len:
-            // end = out_base + 8 + raw_nhst*4 + ncont*2 + npts*9
-            t1 := res
-            t1 <<= 2
-            t1 += 8
-            r_idx = mem64[stack + frame.ncont]
-            if r_idx == 0 then
-                a0 = mem64[stack + frame.slot]
-                t0 = 0
-                mem16[a0 + CacheSlot.w] = t0:32
-                mem16[a0 + CacheSlot.h] = t0:32
-                t0 = 1
-                mem8[a0 + CacheSlot.valid] = t0:32
-                res = 1
+            if res <u 3 then
+                res = 0
                 goto .done
             end
-            r_x = mem64[stack + frame.npts]
-            if r_x == 0 then
-                a0 = mem64[stack + frame.slot]
-                t0 = 0
-                mem16[a0 + CacheSlot.w] = t0:32
-                mem16[a0 + CacheSlot.h] = t0:32
-                t0 = 1
-                mem8[a0 + CacheSlot.valid] = t0:32
-                res = 1
+            if res >u MAX_PTS then
+                res = 0
                 goto .done
             end
-            if r_x >u MAX_PTS then
-                a0 = mem64[stack + frame.slot]
-                t0 = 0
-                mem16[a0 + CacheSlot.w] = t0:32
-                mem16[a0 + CacheSlot.h] = t0:32
-                t0 = 1
-                mem8[a0 + CacheSlot.valid] = t0:32
-                res = 1
-                goto .done
-            end
+            r_y := res                      // npts
 
-            // Compute exact record offsets (using raw nhst from header for offsets!)
-            a0 = mem64[stack + frame.out_base]
-            a0 += t1
-            mem64[stack + frame.end_pts_off] = a0
+            // hdr_bytes = (4 + ncont*2 + 3) & ~3; pts_bytes = npts * 6
             t0 := r_idx
             t0 <<= 1
+            t0 += 7
+            t0 >>= 2
+            t0 <<= 2                        // hdr_bytes
+            a0 := r_y
+            a1 := r_y
+            a0 <<= 2
+            a1 <<= 1
+            a0 += a1                        // npts * 6
             a0 += t0
-            mem64[stack + frame.verts_off] = a0
-            t0 := r_x
-            t0 <<= 3
-            a0 += t0
-            mem64[stack + frame.flg_off] = a0
-            a0 += r_x
-            t1 = mem64[stack + frame.face_len]
-            if a0 >u t1 then
+            if a0 >u r_x then               // must fit inside outline_len
                 res = 0
                 goto .done
             end
 
-            // s16 = (ppem_q6 << 16) / upem
+            a0 = mem64[stack + frame.out_base]
+            a1 := a0
+            a1 += 4
+            mem64[stack + frame.clens_off] = a1
+            a0 += t0
+            mem64[stack + frame.pts_raw_off] = a0
+
+            // Validate contour_lens[0..ncont-1]: each >= 3, sum == npts
+            r_acc = 0
+            r_x = 0
+            while r_x <u r_idx do
+                a0 := r_p0
+                a1 = mem64[stack + frame.clens_off]
+                t0 := r_x
+                t0 <<= 1
+                a1 += t0
+                invoke math.read_le16_u
+                if res <u 3 then
+                    res = 0
+                    goto .done
+                end
+                r_acc += res
+                r_x += 1
+            end
+            if r_acc ~= r_y then
+                res = 0
+                goto .done
+            end
+
+            // s16 = (ppem_q6 << 16) / upem (FaceHeader +24)
             a0 := r_p0
-            a1 = 6
+            a1 = 24
             invoke math.read_le16_u
             if res == 0 then
                 res = 1000
@@ -1683,10 +3627,10 @@ _raster_outline_to_slot:
             end
             mem64[stack + frame.do_hint] = t0
 
-            // Build BlueZones struct on stack
+            // Build BlueZones struct on stack (descent +28, x_height +32, cap_height +34, ascent +26)
             addr_stack @r_acc, frame.zones
             a0 := r_p0
-            a1 = 10                 // descent
+            a1 = 28
             invoke math.read_le16_s
             res *= r_p1
             res >>>= 16
@@ -1694,7 +3638,7 @@ _raster_outline_to_slot:
             mem32[r_acc + BlueZones.z0p] = res:32
 
             a0 := r_p0
-            a1 = 14                 // x_height
+            a1 = 32
             invoke math.read_le16_s
             res *= r_p1
             res >>>= 16
@@ -1702,7 +3646,7 @@ _raster_outline_to_slot:
             mem32[r_acc + BlueZones.z2p] = res:32
 
             a0 := r_p0
-            a1 = 16                 // cap_height
+            a1 = 34
             invoke math.read_le16_s
             res *= r_p1
             res >>>= 16
@@ -1710,7 +3654,7 @@ _raster_outline_to_slot:
             mem32[r_acc + BlueZones.z3p] = res:32
 
             a0 := r_p0
-            a1 = 8                  // ascent
+            a1 = 26
             invoke math.read_le16_s
             res *= r_p1
             res >>>= 16
@@ -1768,81 +3712,64 @@ _raster_outline_to_slot:
                 mem32[r_acc + BlueZones.z4p] = t0:32
             end
 
-            // Snap up to 3 interior horizontal stems
+            // Snap primary interior horizontal stem from GlyphEntry.hstem0 (+12) & hstem1 (+14)
             t0 = 0
-            mem64[stack + frame.hs_cnt] = t0
+            mem64[stack + frame.hs_active] = t0
             t1 = mem64[stack + frame.do_hint]
             if t1 ~= 0 then
-                r_idx = 0
-                while t0 == t0 do
-                    t0 = mem64[stack + frame.nhst]
-                    if r_idx >=u t0 then
-                        break
+                a0 := r_p0
+                a1 = mem64[stack + frame.ge_off]
+                a1 += 12
+                invoke math.read_le16_s
+                r_x := res
+                a0 := r_p0
+                a1 = mem64[stack + frame.ge_off]
+                a1 += 14
+                invoke math.read_le16_s
+                r_y := res
+                movi @t0, HSTEM_UNUSED
+                if r_x ~= t0 then
+                    if r_y ~= t0 then
+                        if r_y >s r_x then
+                            mem64[stack + frame.hs0_fu] = r_x
+                            mem64[stack + frame.hs1_fu] = r_y
+                            a0 := r_x
+                            a0 *= r_p1
+                            a0 >>>= 16
+                            addr_stack @a1, frame.zones
+                            invoke _warp_y_q6
+                            r_x := res
+
+                            a0 := r_y
+                            a0 *= r_p1
+                            a0 >>>= 16
+                            addr_stack @a1, frame.zones
+                            invoke _warp_y_q6
+                            r_y := res
+
+                            // hwp = max(64, (ht - hb + 32) & ~63)
+                            t0 := r_y
+                            t0 -= r_x
+                            t0 += 32
+                            t0 >>>= 6
+                            t0 <<= 6
+                            if t0 <s 64 then
+                                t0 = 64
+                            end
+                            r_x += 32
+                            r_x >>>= 6
+                            r_x <<= 6
+                            mem64[stack + frame.hs0p] = r_x
+                            r_x += t0
+                            mem64[stack + frame.hs1p] = r_x
+                            t0 = 1
+                            mem64[stack + frame.hs_active] = t0
+                        end
                     end
-                    // Read y0_f, y1_f at out_base + 8 + r_idx*4
-                    a0 := r_p0
-                    a1 = mem64[stack + frame.out_base]
-                    a1 += 8
-                    t0 := r_idx
-                    t0 <<= 2
-                    a1 += t0
-                    invoke math.read_le16_s
-                    r_x := res
-                    addr_stack @t1, frame.hs0_fu
-                    mem32[t1 + r_idx * 4] = r_x:32
-
-                    a0 := r_p0
-                    a1 = mem64[stack + frame.out_base]
-                    a1 += 10
-                    t0 := r_idx
-                    t0 <<= 2
-                    a1 += t0
-                    invoke math.read_le16_s
-                    r_y := res
-                    addr_stack @t1, frame.hs1_fu
-                    mem32[t1 + r_idx * 4] = r_y:32
-
-                    // hb = _warp_y_q6((y0_f * s16) >>> 16, &zones)
-                    a0 := r_x
-                    a0 *= r_p1
-                    a0 >>>= 16
-                    addr_stack @a1, frame.zones
-                    invoke _warp_y_q6
-                    r_x := res
-
-                    // ht = _warp_y_q6((y1_f * s16) >>> 16, &zones)
-                    a0 := r_y
-                    a0 *= r_p1
-                    a0 >>>= 16
-                    addr_stack @a1, frame.zones
-                    invoke _warp_y_q6
-                    r_y := res
-
-                    // hwp = max(64, (ht - hb + 32) & ~63)
-                    t0 := r_y
-                    t0 -= r_x
-                    t0 += 32
-                    t0 >>>= 6
-                    t0 <<= 6
-                    if t0 <s 64 then
-                        t0 = 64
-                    end
-                    // hs0p = (hb + 32) & ~63, hs1p = hs0p + hwp
-                    r_x += 32
-                    r_x >>>= 6
-                    r_x <<= 6
-                    addr_stack @t1, frame.hs0p
-                    mem32[t1 + r_idx * 4] = r_x:32
-                    r_x += t0
-                    addr_stack @t1, frame.hs1p
-                    mem32[t1 + r_idx * 4] = r_x:32
-
-                    r_idx += 1
                 end
-                mem64[stack + frame.hs_cnt] = r_idx
             end
 
-            // Optical horizontal stem darkening (macOS weight at small ppem)
+            // Optical horizontal stem darkening (weight at FaceHeader +20)
             r_x = 0
             a0 = mem64[stack + frame.req]
             t0:32 = mem32[a0 + RastRequest.flags]
@@ -1858,7 +3785,7 @@ _raster_outline_to_slot:
                 end
                 if r_x ~= 0 then
                     a0 := r_p0
-                    a1 = 2          // weight
+                    a1 = 20
                     invoke math.read_le16_u
                     if res >=u 600 then
                         t0 := r_x
@@ -1871,7 +3798,7 @@ _raster_outline_to_slot:
             end
             mem64[stack + frame.dark_q6] = r_x
 
-            // Set up scratch pointers inside cache buffer
+            // Set up scratch pointers inside cache buffer (7,168 B total <= 16,384 B)
             t0 = mem64[stack + frame.svc]
             t0 = mem64[t0 + Service.cache_ptr]
             movi @t1, OFF_SCRATCH
@@ -1880,11 +3807,44 @@ _raster_outline_to_slot:
             t0 += 2048
             mem64[stack + frame.pts_y] = t0
             t0 += 2048
+            mem64[stack + frame.nx_buf] = t0
+            t0 += 2048
             mem64[stack + frame.sub_row] = t0
+            t0 += 512
+            mem64[stack + frame.pts_oc] = t0
+
+            // Compute miter-clamped Q14 outward X normals on the fly only when stem darkening is active
+            t0 = mem64[stack + frame.dark_q6]
+            if t0 ~= 0 then
+                r_x = 0                     // ci
+                r_y = 0                     // c_start
+                while r_x == r_x do
+                    t0 = mem64[stack + frame.ncont]
+                    if r_x >=u t0 then
+                        break
+                    end
+                    a0 := r_p0
+                    a1 = mem64[stack + frame.clens_off]
+                    t0 := r_x
+                    t0 <<= 1
+                    a1 += t0
+                    invoke math.read_le16_u
+                    r_acc := res            // clen
+                    a0 := r_p0
+                    t0 = mem64[stack + frame.pts_raw_off]
+                    a0 += t0
+                    a1 := r_y
+                    a2 := r_acc
+                    a3 = mem64[stack + frame.nx_buf]
+                    invoke _compute_contour_normals_x
+                    r_y += r_acc
+                    r_x += 1
+                end
+            end
 
             a0 = mem64[stack + frame.req]
             t0:32 = mem32[a0 + RastRequest.phase]
-            t0 <<= 4                // phase * 16
+            t0 <<= 4                        // phase * 16
             mem64[stack + frame.phase_q6] = t0
 
             movi @t0, 0x7FFFFFFF
@@ -1894,20 +3854,30 @@ _raster_outline_to_slot:
             mem64[stack + frame.max_x] = t0
             mem64[stack + frame.max_y] = t0
 
-            // Transform all npts vertices into device 26.6 space (with stem darkening + blue zones + h-stems)
+            // Transform all npts vertices into device 26.6 space (with stem darkening + blue zones + h-stem)
             r_idx = 0
             while t0 == t0 do
                 t0 = mem64[stack + frame.npts]
                 if r_idx >=u t0 then
                     break
                 end
-                // vo = verts_off + r_idx * 8
-                r_acc = mem64[stack + frame.verts_off]
+                // po = pts_raw_off + r_idx * 6
+                r_acc = mem64[stack + frame.pts_raw_off]
                 t0 := r_idx
-                t0 <<= 3
+                t1 := r_idx
+                t0 <<= 2
+                t1 <<= 1
+                t0 += t1
                 r_acc += t0
 
-                // x_fu, y_fu, nx_q14
+                // Cache on_curve (+4) into pts_oc[r_idx]
+                t0 := r_p0
+                t0 += r_acc
+                t1 = mem8[t0 + 4]
+                a0 = mem64[stack + frame.pts_oc]
+                mem8[a0 + r_idx] = t1:32
+
+                // x_fu (+0), y_fu (+2)
                 a0 := r_p0
                 a1 := r_acc
                 invoke math.read_le16_s
@@ -1926,14 +3896,13 @@ _raster_outline_to_slot:
                 r_x >>>= 16
                 t0 = mem64[stack + frame.dark_q6]
                 if t0 ~= 0 then
-                    a0 := r_p0
-                    a1 := r_acc
-                    a1 += 4
-                    invoke math.read_le16_s
-                    t0 = mem64[stack + frame.dark_q6]
-                    res *= t0
-                    res >>>= 14
-                    r_x += res
+                    a0 = mem64[stack + frame.nx_buf]
+                    t1:32 = mem32[a0 + r_idx * 4]
+                    t1 <<= 32
+                    t1 >>>= 32
+                    t1 *= t0
+                    t1 >>>= 14
+                    r_x += t1
                 end
                 t0 = mem64[stack + frame.phase_q6]
                 r_x += t0
@@ -1945,7 +3914,7 @@ _raster_outline_to_slot:
                 end
 
                 // yq = (y_fu * s16 + 32768) >>> 16, then h-stem snap or blue-zone warp
-                a2 := r_y           // keep raw y_fu in a2
+                a2 := r_y
                 r_y *= r_p1
                 movi @t0, 32768
                 r_y += t0
@@ -1953,45 +3922,30 @@ _raster_outline_to_slot:
 
                 t0 = mem64[stack + frame.do_hint]
                 if t0 ~= 0 then
-                    a3 = 0          // snapped = 0
-                    a4 = 0          // hsi = 0
-                    a5 = mem64[stack + frame.hs_cnt]
-                    while a4 <u a5 do
-                        addr_stack @t0, frame.hs0_fu
-                        t1:32 = mem32[t0 + a4 * 4]
-                        t1 <<= 32
-                        t1 >>>= 32
+                    a3 = 0
+                    t1 = mem64[stack + frame.hs_active]
+                    if t1 ~= 0 then
                         t0 := a2
+                        t1 = mem64[stack + frame.hs0_fu]
                         t0 -= t1
                         if t0 <s 0 then
                             t0 = -t0
                         end
                         if t0 <=s 10 then
-                            addr_stack @t0, frame.hs0p
-                            r_y:32 = mem32[t0 + a4 * 4]
-                            r_y <<= 32
-                            r_y >>>= 32
+                            r_y = mem64[stack + frame.hs0p]
                             a3 = 1
-                            break
+                        else
+                            t0 := a2
+                            t1 = mem64[stack + frame.hs1_fu]
+                            t0 -= t1
+                            if t0 <s 0 then
+                                t0 = -t0
+                            end
+                            if t0 <=s 10 then
+                                r_y = mem64[stack + frame.hs1p]
+                                a3 = 1
+                            end
                         end
-                        addr_stack @t0, frame.hs1_fu
-                        t1:32 = mem32[t0 + a4 * 4]
-                        t1 <<= 32
-                        t1 >>>= 32
-                        t0 := a2
-                        t0 -= t1
-                        if t0 <s 0 then
-                            t0 = -t0
-                        end
-                        if t0 <=s 10 then
-                            addr_stack @t0, frame.hs1p
-                            r_y:32 = mem32[t0 + a4 * 4]
-                            r_y <<= 32
-                            r_y >>>= 32
-                            a3 = 1
-                            break
-                        end
-                        a4 += 1
                     end
                     if a3 == 0 then
                         a0 := r_y
@@ -2144,14 +4098,8 @@ _raster_outline_to_slot:
                 r_idx += 1
             end
 
-            // Allocate mask + transient area/cover workspace from arena
-            r_x = mem64[stack + frame.cols]
-            r_x += 1
+            // Allocate mask + transient area/cover workspace (with automatic band striping for huge glyphs)
             t0 = mem64[stack + frame.out_h]
-            r_x *= t0               // cell_cnt
-            r_y := r_x
-            r_y <<= 3               // cell_bytes = cell_cnt * 8
-
             t1 = mem64[stack + frame.out_w]
             a0 = mem64[stack + frame.mode]
             if a0 == MODE_LCD_RGB then
@@ -2160,20 +4108,50 @@ _raster_outline_to_slot:
                 t1 += a1
             end
             mem64[stack + frame.stride_b] = t1
-            t1 *= t0                // mask_bytes
+            t1 *= t0                        // mask_bytes
             t1 += 3
             t1 >>= 2
-            t1 <<= 2                // mask_aligned
+            t1 <<= 2                        // mask_aligned
             mem64[stack + frame.mask_aligned] = t1
 
-            a2 := t1
-            a2 += r_y               // total transient need
+            // row_cell_bytes = (cols + 1) * 8
+            r_x = mem64[stack + frame.cols]
+            r_x += 1
+            r_y := r_x
+            r_y <<= 3                       // bytes per row for area + cover
+
             a3 = mem64[stack + frame.svc]
             a4:32 = mem32[a3 + Service.arena_cap]
+            a2 := t1
+            a2 += r_y
             if a2 >u a4 then
+                // Even 1 band row + mask doesn't fit in arena
                 res = 0
                 goto .done
             end
+
+            // Choose band_h = min(out_h, (arena_cap - mask_aligned) / row_cell_bytes)
+            a0 := a4
+            a0 -= t1
+            a1 := r_y
+            invoke math.divide_unsigned_64
+            t0 = mem64[stack + frame.out_h]
+            if res >u t0 then
+                res := t0
+            end
+            if res == 0 then
+                res = 0
+                goto .done
+            end
+            mem64[stack + frame.band_h] = res
+
+            // total_need = mask_aligned + band_h * row_cell_bytes
+            a2 := res
+            a2 *= r_y
+            t1 = mem64[stack + frame.mask_aligned]
+            a2 += t1
+            a3 = mem64[stack + frame.svc]
+            a4:32 = mem32[a3 + Service.arena_cap]
             a5:32 = mem32[a3 + Service.arena_pos]
             a5 += a2
             if a5 >u a4 then
@@ -2194,382 +4172,417 @@ _raster_outline_to_slot:
             t0 += a5
             mem64[stack + frame.dst_mask] = t0
 
-            // area_buf = dst_mask + mask_aligned, cover_buf = area_buf + cell_cnt * 4
+            // area_buf = dst_mask + mask_aligned, cover_buf = area_buf + (cols+1)*band_h*4
             t1 = mem64[stack + frame.mask_aligned]
             t0 += t1
             mem64[stack + frame.area_buf] = t0
-            a0 := r_x
+            a0 = mem64[stack + frame.cols]
+            a0 += 1
+            a1 = mem64[stack + frame.band_h]
+            a0 *= a1
             a0 <<= 2
             a0 += t0
             mem64[stack + frame.cover_buf] = a0
 
-            // Zero area_buf & cover_buf (r_x cells each)
-            r_idx = 0
-            t1 = 0
-            while r_idx <u r_x do
-                mem32[t0 + r_idx * 4] = t1:32
-                mem32[a0 + r_idx * 4] = t1:32
-                r_idx += 1
-            end
-
-            // Populate stack-local AreaGrid
-            addr_stack @a1, frame.grid
-            mem64[a1 + AreaGrid.area] = t0
-            mem64[a1 + AreaGrid.cover] = a0
-            t0 = mem64[stack + frame.cols]
-            mem32[a1 + AreaGrid.cols] = t0:32
-            t0 = mem64[stack + frame.out_h]
-            mem32[a1 + AreaGrid.rows] = t0:32
-
-            // Walk all contours and emit exact analytic lines & quadratic Beziers
+            // Rasterize horizontally in 1 (normal) or more (huge display glyph) bands
             t0 = 0
-            mem64[stack + frame.c_start] = t0
-            mem64[stack + frame.ci] = t0
+            mem64[stack + frame.band_y] = t0
 
             while t0 == t0 do
-                t0 = mem64[stack + frame.ci]
-                t1 = mem64[stack + frame.ncont]
+                t0 = mem64[stack + frame.band_y]
+                t1 = mem64[stack + frame.out_h]
                 if t0 >=u t1 then
                     break
                 end
-                a0 := r_p0
-                a1 = mem64[stack + frame.end_pts_off]
-                t0 <<= 1
-                a1 += t0
-                invoke math.read_le16_u
-                t1 = mem64[stack + frame.npts]
-                if res >=u t1 then
-                    res = 0
-                    goto .done
+                // cur_h = min(band_h, out_h - band_y)
+                t1 -= t0
+                t0 = mem64[stack + frame.band_h]
+                if t0 >u t1 then
+                    t0 := t1
                 end
-                mem64[stack + frame.c_end] = res
+                mem64[stack + frame.cur_h] = t0
 
-                r_x = mem64[stack + frame.c_start]
-                if r_x <=u res then
-                    // Determine contour start on-curve point (st_x, st_y) & iteration range [r_idx..lim]
-                    a2 = mem64[stack + frame.flg_off]
-                    a3 := r_p0
-                    a3 += a2
-                    a4 = mem64[stack + frame.pts_x]
-                    a5 = mem64[stack + frame.pts_y]
+                // Zero area_buf & cover_buf for (cols + 1) * cur_h cells
+                r_x = mem64[stack + frame.cols]
+                r_x += 1
+                r_x *= t0
+                t0 = mem64[stack + frame.area_buf]
+                a0 = mem64[stack + frame.cover_buf]
+                r_idx = 0
+                t1 = 0
+                while r_idx <u r_x do
+                    mem32[t0 + r_idx * 4] = t1:32
+                    mem32[a0 + r_idx * 4] = t1:32
+                    r_idx += 1
+                end
 
-                    t0 = mem8[a3 + r_x]
-                    t0 &= 1
-                    if t0 ~= 0 then
-                        t0:32 = mem32[a4 + r_x * 4]
-                        t0 <<= 32
-                        t0 >>>= 32
-                        mem64[stack + frame.st_x] = t0
-                        t0:32 = mem32[a5 + r_x * 4]
-                        t0 <<= 32
-                        t0 >>>= 32
-                        mem64[stack + frame.st_y] = t0
-                        r_idx := r_x
-                        r_idx += 1
-                        mem64[stack + frame.lim] = res
-                    else
-                        t0 = mem8[a3 + res]
+                // Populate stack-local AreaGrid for this band
+                addr_stack @a1, frame.grid
+                mem64[a1 + AreaGrid.area] = t0
+                mem64[a1 + AreaGrid.cover] = a0
+                t0 = mem64[stack + frame.cols]
+                mem32[a1 + AreaGrid.cols] = t0:32
+                t0 = mem64[stack + frame.cur_h]
+                mem32[a1 + AreaGrid.rows] = t0:32
+
+                // Walk all contours and emit exact analytic lines & quadratic Beziers
+                r_p0 = mem64[stack + frame.fb]
+                t0 = 0
+                mem64[stack + frame.c_start] = t0
+                mem64[stack + frame.ci] = t0
+
+                while t0 == t0 do
+                    t0 = mem64[stack + frame.ci]
+                    t1 = mem64[stack + frame.ncont]
+                    if t0 >=u t1 then
+                        break
+                    end
+                    a0 := r_p0
+                    a1 = mem64[stack + frame.clens_off]
+                    t0 <<= 1
+                    a1 += t0
+                    invoke math.read_le16_u
+                    r_x = mem64[stack + frame.c_start]
+                    res += r_x
+                    res -= 1                // c_end = c_start + clen - 1
+                    mem64[stack + frame.c_end] = res
+
+                    if r_x <=u res then
+                        a3 = mem64[stack + frame.pts_oc]
+                        a4 = mem64[stack + frame.pts_x]
+                        a5 = mem64[stack + frame.pts_y]
+
+                        t0 = mem8[a3 + r_x]
                         t0 &= 1
                         if t0 ~= 0 then
-                            t0:32 = mem32[a4 + res * 4]
+                            t0:32 = mem32[a4 + r_x * 4]
                             t0 <<= 32
                             t0 >>>= 32
                             mem64[stack + frame.st_x] = t0
-                            t0:32 = mem32[a5 + res * 4]
+                            t0:32 = mem32[a5 + r_x * 4]
                             t0 <<= 32
                             t0 >>>= 32
-                            mem64[stack + frame.st_y] = t0
-                            if res >u r_x then
-                                r_idx := r_x
-                                t1 := res
-                                t1 -= 1
-                                mem64[stack + frame.lim] = t1
-                            else
-                                r_idx := res
-                                r_idx += 1
-                                mem64[stack + frame.lim] = res
-                            end
-                        else
-                            t0:32 = mem32[a4 + res * 4]
-                            t0 <<= 32
-                            t0 >>>= 32
-                            t1:32 = mem32[a4 + r_x * 4]
-                            t1 <<= 32
-                            t1 >>>= 32
-                            t0 += t1
-                            t0 >>>= 1
-                            mem64[stack + frame.st_x] = t0
-
-                            t0:32 = mem32[a5 + res * 4]
-                            t0 <<= 32
-                            t0 >>>= 32
-                            t1:32 = mem32[a5 + r_x * 4]
-                            t1 <<= 32
-                            t1 >>>= 32
-                            t0 += t1
-                            t0 >>>= 1
                             mem64[stack + frame.st_y] = t0
                             r_idx := r_x
+                            r_idx += 1
                             mem64[stack + frame.lim] = res
-                        end
-                    end
-
-                    // cx_p in r_x, cy_p in r_y
-                    r_x = mem64[stack + frame.st_x]
-                    r_y = mem64[stack + frame.st_y]
-                    t0 = 0
-                    mem64[stack + frame.has_off] = t0
-                    mem64[stack + frame.ox_p] = t0
-                    mem64[stack + frame.oy_p] = t0
-
-                    t0 = mem64[stack + frame.lim]
-                    while r_idx <=u t0 do
-                        t0 = mem64[stack + frame.pts_x]
-                        r_acc:32 = mem32[t0 + r_idx * 4]
-                        r_acc <<= 32
-                        r_acc >>>= 32   // qx
-                        t0 = mem64[stack + frame.pts_y]
-                        r_p1:32 = mem32[t0 + r_idx * 4]
-                        r_p1 <<= 32
-                        r_p1 >>>= 32    // qy
-
-                        t0 = mem64[stack + frame.flg_off]
-                        t0 += r_p0
-                        t1 = mem8[t0 + r_idx]
-                        t1 &= 1
-                        if t1 == 0 then
-                            // Off-curve control point
-                            t0 = mem64[stack + frame.has_off]
-                            if t0 ~= 0 then
-                                // Implied on-curve midpoint (mx, my)
-                                a3 = mem64[stack + frame.ox_p]
-                                a4 = mem64[stack + frame.oy_p]
-                                t0 := a3
-                                t0 += r_acc
-                                t0 >>>= 1
-                                t1 := a4
-                                t1 += r_p1
-                                t1 >>>= 1
-
-                                // Pack (mx, my) into a5
-                                a5 := t1
-                                a5 <<= 32
-                                a2:32 := t0:32
-                                a5 |= a2
-
-                                addr_stack @a0, frame.grid
-                                a1 := r_x
-                                a2 := r_y
-                                r_x := t0
-                                r_y := t1
-                                invoke _area_emit_quad
-                            end
-                            mem64[stack + frame.ox_p] = r_acc
-                            mem64[stack + frame.oy_p] = r_p1
-                            t0 = 1
-                            mem64[stack + frame.has_off] = t0
                         else
-                            // On-curve point
-                            t0 = mem64[stack + frame.has_off]
+                            t0 = mem8[a3 + res]
+                            t0 &= 1
                             if t0 ~= 0 then
-                                a5 := r_p1
-                                a5 <<= 32
-                                a2:32 := r_acc:32
-                                a5 |= a2
-                                addr_stack @a0, frame.grid
-                                a1 := r_x
-                                a2 := r_y
-                                a3 = mem64[stack + frame.ox_p]
-                                a4 = mem64[stack + frame.oy_p]
-                                invoke _area_emit_quad
-                                t0 = 0
+                                t0:32 = mem32[a4 + res * 4]
+                                t0 <<= 32
+                                t0 >>>= 32
+                                mem64[stack + frame.st_x] = t0
+                                t0:32 = mem32[a5 + res * 4]
+                                t0 <<= 32
+                                t0 >>>= 32
+                                mem64[stack + frame.st_y] = t0
+                                if res >u r_x then
+                                    r_idx := r_x
+                                    t1 := res
+                                    t1 -= 1
+                                    mem64[stack + frame.lim] = t1
+                                else
+                                    r_idx := res
+                                    r_idx += 1
+                                    mem64[stack + frame.lim] = res
+                                end
+                            else
+                                t0:32 = mem32[a4 + res * 4]
+                                t0 <<= 32
+                                t0 >>>= 32
+                                t1:32 = mem32[a4 + r_x * 4]
+                                t1 <<= 32
+                                t1 >>>= 32
+                                t0 += t1
+                                t0 >>>= 1
+                                mem64[stack + frame.st_x] = t0
+
+                                t0:32 = mem32[a5 + res * 4]
+                                t0 <<= 32
+                                t0 >>>= 32
+                                t1:32 = mem32[a5 + r_x * 4]
+                                t1 <<= 32
+                                t1 >>>= 32
+                                t0 += t1
+                                t0 >>>= 1
+                                mem64[stack + frame.st_y] = t0
+                                r_idx := r_x
+                                mem64[stack + frame.lim] = res
+                            end
+                        end
+
+                        r_x = mem64[stack + frame.st_x]
+                        r_y = mem64[stack + frame.st_y]
+                        t0 = 0
+                        mem64[stack + frame.has_off] = t0
+                        mem64[stack + frame.ox_p] = t0
+                        mem64[stack + frame.oy_p] = t0
+
+                        t0 = mem64[stack + frame.lim]
+                        while r_idx <=u t0 do
+                            t0 = mem64[stack + frame.pts_x]
+                            r_acc:32 = mem32[t0 + r_idx * 4]
+                            r_acc <<= 32
+                            r_acc >>>= 32   // qx
+                            t0 = mem64[stack + frame.pts_y]
+                            r_p1:32 = mem32[t0 + r_idx * 4]
+                            r_p1 <<= 32
+                            r_p1 >>>= 32    // qy
+
+                            t0 = mem64[stack + frame.pts_oc]
+                            t1 = mem8[t0 + r_idx]
+                            t1 &= 1
+                            if t1 == 0 then
+                                // Off-curve control point
+                                t0 = mem64[stack + frame.has_off]
+                                if t0 ~= 0 then
+                                    // Implied on-curve midpoint (mx, my)
+                                    a3 = mem64[stack + frame.ox_p]
+                                    a4 = mem64[stack + frame.oy_p]
+                                    t0 := a3
+                                    t0 += r_acc
+                                    t0 >>>= 1
+                                    t1 := a4
+                                    t1 += r_p1
+                                    t1 >>>= 1
+
+                                    a5 := t1
+                                    a5 <<= 32
+                                    a2:32 := t0:32
+                                    a5 |= a2
+
+                                    addr_stack @a0, frame.grid
+                                    a1 := r_x
+                                    a2 := r_y
+                                    r_x := t0
+                                    r_y := t1
+                                    invoke _area_emit_quad
+                                end
+                                mem64[stack + frame.ox_p] = r_acc
+                                mem64[stack + frame.oy_p] = r_p1
+                                t0 = 1
                                 mem64[stack + frame.has_off] = t0
                             else
-                                addr_stack @a0, frame.grid
-                                a1 := r_x
-                                a2 := r_y
-                                a3 := r_acc
-                                a4 := r_p1
-                                invoke _area_emit_line
+                                // On-curve point
+                                t0 = mem64[stack + frame.has_off]
+                                if t0 ~= 0 then
+                                    a5 := r_p1
+                                    a5 <<= 32
+                                    a2:32 := r_acc:32
+                                    a5 |= a2
+                                    addr_stack @a0, frame.grid
+                                    a1 := r_x
+                                    a2 := r_y
+                                    a3 = mem64[stack + frame.ox_p]
+                                    a4 = mem64[stack + frame.oy_p]
+                                    invoke _area_emit_quad
+                                    t0 = 0
+                                    mem64[stack + frame.has_off] = t0
+                                else
+                                    addr_stack @a0, frame.grid
+                                    a1 := r_x
+                                    a2 := r_y
+                                    a3 := r_acc
+                                    a4 := r_p1
+                                    invoke _area_emit_line
+                                end
+                                r_x := r_acc
+                                r_y := r_p1
                             end
-                            r_x := r_acc
-                            r_y := r_p1
+                            r_idx += 1
+                            t0 = mem64[stack + frame.lim]
                         end
-                        r_idx += 1
-                        t0 = mem64[stack + frame.lim]
+
+                        // Close contour back to (st_x, st_y)
+                        t0 = mem64[stack + frame.has_off]
+                        if t0 ~= 0 then
+                            a5 = mem64[stack + frame.st_y]
+                            a5 <<= 32
+                            a2 = mem64[stack + frame.st_x]
+                            a2:32 := a2:32
+                            a5 |= a2
+                            addr_stack @a0, frame.grid
+                            a1 := r_x
+                            a2 := r_y
+                            a3 = mem64[stack + frame.ox_p]
+                            a4 = mem64[stack + frame.oy_p]
+                            invoke _area_emit_quad
+                        else
+                            addr_stack @a0, frame.grid
+                            a1 := r_x
+                            a2 := r_y
+                            a3 = mem64[stack + frame.st_x]
+                            a4 = mem64[stack + frame.st_y]
+                            invoke _area_emit_line
+                        end
                     end
 
-                    // Close contour back to (st_x, st_y)
-                    t0 = mem64[stack + frame.has_off]
-                    if t0 ~= 0 then
-                        a5 = mem64[stack + frame.st_y]
-                        a5 <<= 32
-                        a2 = mem64[stack + frame.st_x]
-                        a2:32 := a2:32
-                        a5 |= a2
-                        addr_stack @a0, frame.grid
-                        a1 := r_x
-                        a2 := r_y
-                        a3 = mem64[stack + frame.ox_p]
-                        a4 = mem64[stack + frame.oy_p]
-                        invoke _area_emit_quad
+                    t0 = mem64[stack + frame.c_end]
+                    t0 += 1
+                    mem64[stack + frame.c_start] = t0
+                    t1 = mem64[stack + frame.ci]
+                    t1 += 1
+                    mem64[stack + frame.ci] = t1
+                end
+
+                // Prefix-sum signed area + cover into final 8-bit coverage mask for [band_y .. band_y + cur_h)
+                r_idx = 0
+                r_p0 = mem64[stack + frame.area_buf]
+                r_p1 = mem64[stack + frame.cover_buf]
+
+                while t0 == t0 do
+                    t0 = mem64[stack + frame.cur_h]
+                    if r_idx >=u t0 then
+                        break
+                    end
+                    // roff = r_idx * (cols + 1)
+                    a0 = mem64[stack + frame.cols]
+                    a1 := a0
+                    a1 += 1
+                    a1 *= r_idx
+                    r_acc = 0
+
+                    // dst_row = dst_mask + (band_y + r_idx) * stride_b
+                    a4 = mem64[stack + frame.band_y]
+                    a4 += r_idx
+                    t0 = mem64[stack + frame.stride_b]
+                    a4 *= t0
+                    t0 = mem64[stack + frame.dst_mask]
+                    a4 += t0
+
+                    a2 = mem64[stack + frame.mode]
+                    if a2 == MODE_LCD_RGB then
+                        a3 = mem64[stack + frame.sub_row]
+                        r_x = 0
+                        while r_x <u a0 do
+                            a5 := a1
+                            a5 += r_x
+                            t0:32 = mem32[r_p0 + a5 * 4]
+                            t0 <<= 32
+                            t0 >>>= 32
+                            t1 := r_acc
+                            t1 <<= 7
+                            t0 += t1
+                            t1:32 = mem32[r_p1 + a5 * 4]
+                            t1 <<= 32
+                            t1 >>>= 32
+                            r_acc += t1
+                            if t0 <s 0 then
+                                t0 = -t0
+                            end
+                            t1 = 255
+                            t0 *= t1
+                            movi @t1, 4096
+                            t0 += t1
+                            t0 >>= 13
+                            if t0 >u 255 then
+                                t0 = 255
+                            end
+                            mem8[a3 + r_x] = t0:32
+                            r_x += 1
+                        end
+
+                        // 5-tap ClearType FIR filter: [8, 77, 86, 77, 8] / 256
+                        r_x = 0
+                        while r_x <u a0 do
+                            r_y = 0
+                            if r_x >=u 2 then
+                                t0 := r_x
+                                t0 -= 2
+                                r_y = mem8[a3 + t0]
+                            end
+                            t0 := r_x
+                            t0 += 2
+                            if t0 <u a0 then
+                                t1 = mem8[a3 + t0]
+                                r_y += t1
+                            end
+                            r_y <<= 3
+
+                            a5 = 0
+                            if r_x >=u 1 then
+                                t0 := r_x
+                                t0 -= 1
+                                a5 = mem8[a3 + t0]
+                            end
+                            t0 := r_x
+                            t0 += 1
+                            if t0 <u a0 then
+                                t1 = mem8[a3 + t0]
+                                a5 += t1
+                            end
+                            t0 = 77
+                            a5 *= t0
+                            r_y += a5
+
+                            t0 = mem8[a3 + r_x]
+                            t1 = 86
+                            t0 *= t1
+                            r_y += t0
+                            r_y += 128
+                            r_y >>= 8
+                            if r_y >u 255 then
+                                r_y = 255
+                            end
+                            mem8[a4 + r_x] = r_y:32
+                            r_x += 1
+                        end
                     else
-                        addr_stack @a0, frame.grid
-                        a1 := r_x
-                        a2 := r_y
-                        a3 = mem64[stack + frame.st_x]
-                        a4 = mem64[stack + frame.st_y]
-                        invoke _area_emit_line
+                        // Grayscale AA direct output
+                        r_x = 0
+                        while r_x <u a0 do
+                            a5 := a1
+                            a5 += r_x
+                            t0:32 = mem32[r_p0 + a5 * 4]
+                            t0 <<= 32
+                            t0 >>>= 32
+                            t1 := r_acc
+                            t1 <<= 7
+                            t0 += t1
+                            t1:32 = mem32[r_p1 + a5 * 4]
+                            t1 <<= 32
+                            t1 >>>= 32
+                            r_acc += t1
+                            if t0 <s 0 then
+                                t0 = -t0
+                            end
+                            t1 = 255
+                            t0 *= t1
+                            movi @t1, 4096
+                            t0 += t1
+                            t0 >>= 13
+                            if t0 >u 255 then
+                                t0 = 255
+                            end
+                            mem8[a4 + r_x] = t0:32
+                            r_x += 1
+                        end
                     end
+                    r_idx += 1
                 end
 
-                t0 = mem64[stack + frame.c_end]
-                t0 += 1
-                mem64[stack + frame.c_start] = t0
-                t1 = mem64[stack + frame.ci]
-                t1 += 1
-                mem64[stack + frame.ci] = t1
-            end
-
-            // Prefix-sum signed area + cover into final 8-bit coverage mask
-            // (plus balanced 5-tap FIR [8, 77, 86, 77, 8] / 256 for LCD RGB!)
-            r_idx = 0               // row r = 0..out_h-1
-            r_p0 = mem64[stack + frame.area_buf]
-            r_p1 = mem64[stack + frame.cover_buf]
-
-            while t0 == t0 do
-                t0 = mem64[stack + frame.out_h]
-                if r_idx >=u t0 then
-                    break
-                end
-                // roff = r * (cols + 1)
-                a0 = mem64[stack + frame.cols]
-                a1 := a0
-                a1 += 1
-                a1 *= r_idx         // roff
-                r_acc = 0
-
-                a2 = mem64[stack + frame.mode]
-                if a2 == MODE_LCD_RGB then
-                    // Prefix sum into sub_row[0..cols-1]
-                    a3 = mem64[stack + frame.sub_row]
-                    r_x = 0
-                    while r_x <u a0 do
-                        a4 := a1
-                        a4 += r_x
-                        t0:32 = mem32[r_p0 + a4 * 4]
+                // Advance band_y; shift pts_y up by cur_h << 6 if more bands remain
+                t0 = mem64[stack + frame.band_y]
+                t1 = mem64[stack + frame.cur_h]
+                t0 += t1
+                mem64[stack + frame.band_y] = t0
+                a0 = mem64[stack + frame.out_h]
+                if t0 <u a0 then
+                    t1 <<= 6
+                    r_idx = 0
+                    r_acc = mem64[stack + frame.npts]
+                    a3 = mem64[stack + frame.pts_y]
+                    while r_idx <u r_acc do
+                        t0:32 = mem32[a3 + r_idx * 4]
                         t0 <<= 32
                         t0 >>>= 32
-                        t1 := r_acc
-                        t1 <<= 7
-                        t0 += t1
-                        t1:32 = mem32[r_p1 + a4 * 4]
-                        t1 <<= 32
-                        t1 >>>= 32
-                        r_acc += t1
-                        if t0 <s 0 then
-                            t0 = -t0
-                        end
-                        t1 = 255
-                        t0 *= t1
-                        movi @t1, 4096
-                        t0 += t1
-                        t0 >>= 13
-                        if t0 >u 255 then
-                            t0 = 255
-                        end
-                        mem8[a3 + r_x] = t0:32
-                        r_x += 1
-                    end
-
-                    // 5-tap ClearType FIR filter: [8, 77, 86, 77, 8] / 256
-                    a4 = mem64[stack + frame.stride_b]
-                    a4 *= r_idx
-                    t0 = mem64[stack + frame.dst_mask]
-                    a4 += t0
-                    r_x = 0
-                    while r_x <u a0 do
-                        // outer sum = (v_m2 + v_p2) * 8
-                        r_y = 0
-                        if r_x >=u 2 then
-                            t0 := r_x
-                            t0 -= 2
-                            r_y = mem8[a3 + t0]
-                        end
-                        t0 := r_x
-                        t0 += 2
-                        if t0 <u a0 then
-                            t1 = mem8[a3 + t0]
-                            r_y += t1
-                        end
-                        r_y <<= 3
-
-                        // mid sum = (v_m1 + v_p1) * 77
-                        a5 = 0
-                        if r_x >=u 1 then
-                            t0 := r_x
-                            t0 -= 1
-                            a5 = mem8[a3 + t0]
-                        end
-                        t0 := r_x
-                        t0 += 1
-                        if t0 <u a0 then
-                            t1 = mem8[a3 + t0]
-                            a5 += t1
-                        end
-                        t0 = 77
-                        a5 *= t0
-                        r_y += a5
-
-                        // center = v_0 * 86
-                        t0 = mem8[a3 + r_x]
-                        t1 = 86
-                        t0 *= t1
-                        r_y += t0
-                        r_y += 128
-                        r_y >>= 8
-                        if r_y >u 255 then
-                            r_y = 255
-                        end
-                        mem8[a4 + r_x] = r_y:32
-                        r_x += 1
-                    end
-                else
-                    // Grayscale AA direct output
-                    a4 = mem64[stack + frame.stride_b]
-                    a4 *= r_idx
-                    t0 = mem64[stack + frame.dst_mask]
-                    a4 += t0
-                    r_x = 0
-                    while r_x <u a0 do
-                        a5 := a1
-                        a5 += r_x
-                        t0:32 = mem32[r_p0 + a5 * 4]
-                        t0 <<= 32
-                        t0 >>>= 32
-                        t1 := r_acc
-                        t1 <<= 7
-                        t0 += t1
-                        t1:32 = mem32[r_p1 + a5 * 4]
-                        t1 <<= 32
-                        t1 >>>= 32
-                        r_acc += t1
-                        if t0 <s 0 then
-                            t0 = -t0
-                        end
-                        t1 = 255
-                        t0 *= t1
-                        movi @t1, 4096
-                        t0 += t1
-                        t0 >>= 13
-                        if t0 >u 255 then
-                            t0 = 255
-                        end
-                        mem8[a4 + r_x] = t0:32
-                        r_x += 1
+                        t0 -= t1
+                        mem32[a3 + r_idx * 4] = t0:32
+                        r_idx += 1
                     end
                 end
-                r_idx += 1
             end
 
             // Commit arena_pos & CacheSlot metadata
@@ -2638,9 +4651,9 @@ _ensure_msdf_chunk:
                 end
             end
 
-            // Read msdf_off (+48) and msdf_len (+52)
+            // Read msdf_off (+84) and msdf_len (+88)
             a0 := fb_in
-            a1 = 48
+            a1 = 84
             invoke math.read_le32_u
             if res == 0 then
                 res = 0
@@ -2649,9 +4662,9 @@ _ensure_msdf_chunk:
             mem64[stack + frame.msdf_sec] = res
 
             a0 = mem64[stack + frame.fb]
-            a1 = 52
+            a1 = 88
             invoke math.read_le32_u
-            if res <u 4 then
+            if res <u 8 then
                 res = 0
                 goto .done
             end
@@ -2665,7 +4678,7 @@ _ensure_msdf_chunk:
                 goto .done
             end
 
-            // Read nchunks at msdf_sec
+            // Read nchunks (+0) and desc_count (+4) at msdf_sec
             a0 = mem64[stack + frame.fb]
             a1 = mem64[stack + frame.msdf_sec]
             invoke math.read_le32_u
@@ -2675,26 +4688,38 @@ _ensure_msdf_chunk:
                 goto .done
             end
 
-            // Validate directory entry fits in msdf_len: 4 + (cid+1)*12 <= msdf_len
+            a0 = mem64[stack + frame.fb]
+            a1 = mem64[stack + frame.msdf_sec]
+            a1 += 4
+            invoke math.read_le32_u
+            // desc_bytes = desc_count * 12
+            dir_off := res
+            dir_off <<= 3
+            res <<= 2
+            dir_off += res
+            dir_off += 8                    // chunk dir offset relative to msdf_sec
+
+            // Validate chunk directory entry fits in msdf_len: dir_off + (cid+1)*12 <= msdf_len
+            t0 = mem64[stack + frame.cid]
             t1 := t0
             t1 += 1
             a0 := t1
             a0 <<= 3
             t1 <<= 2
             a0 += t1
-            a0 += 4
+            a0 += dir_off
             t1 = mem64[stack + frame.msdf_len]
             if a0 >u t1 then
                 res = 0
                 goto .done
             end
 
-            // dir_off = msdf_sec + 4 + cid * 12
-            dir_off := t0
-            dir_off <<= 3
+            // dir_off = msdf_sec + dir_off + cid * 12
+            a0 := t0
+            a0 <<= 3
             t0 <<= 2
-            dir_off += t0
-            dir_off += 4
+            a0 += t0
+            dir_off += a0
             t0 = mem64[stack + frame.msdf_sec]
             dir_off += t0
 
@@ -2727,6 +4752,14 @@ _ensure_msdf_chunk:
                 res = 0
                 goto .done
             end
+
+            // Invalidate cached chunk tags BEFORE inflating into OFF_MSDF_CHUNK so partial/failed inflate never leaves stale tags
+            a0 = mem64[stack + frame.svc]
+            movi @t0, 0xFFFFFFFF
+            mem32[a0 + Service.msdf_cur_face] = t0:32
+            mem32[a0 + Service.msdf_cur_cid] = t0:32
+            t0 = 0
+            mem32[a0 + Service.msdf_cur_len] = t0:32
 
             // Inflate zlib chunk via std/compress/deflate.asm
             a0 = mem64[stack + frame.fb]
@@ -2795,7 +4828,7 @@ _raster_msdf_to_slot:
         let res @ abi.ret0
         let t0 @ abi.t0, t1 @ abi.t1
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(svc: u64, req: u64, slot: u64, fb: u64, met_off: u64, tile: u64, tw: u64, th: u64, upem: u64, dens: u64, pxr: u64, tx0_fu: u64, ty0_fu: u64, ppem_q6: u64, phase_q6: u64, px0: u64, py_top: u64, out_w: u64, out_h: u64, mask_off: u64, dst_mask: u64, step_q8: u64, sd_scale_q8: u64, u0_q8: u64, v_q8: u64, row: u64, col: u64, max_u: u64, max_v: u64, fv: u64, ifv: u64, r0_off: u64, r1_off: u64, drow: u64, u_q8: u64, tr: u64, tg: u64, tb: u64, ta: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(svc: u64, req: u64, slot: u64, fb: u64, ge_off: u64, desc_off: u64, tile: u64, tw: u64, th: u64, upem: u64, dens: u64, pxr: u64, tx0_fu: u64, ty0_fu: u64, ppem_q6: u64, phase_q6: u64, px0: u64, py_top: u64, out_w: u64, out_h: u64, mask_off: u64, dst_mask: u64, step_q8: u64, sd_scale_q8: u64, u0_q8: u64, v_q8: u64, row: u64, col: u64, max_u: u64, max_v: u64, fv: u64, ifv: u64, r0_off: u64, r1_off: u64, drow: u64, u_q8: u64, tr: u64, tg: u64, tb: u64, ta: u64), align 16
             let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4, r_s5 @ abi.s5
 
             mem64[stack + frame.svc] = svc_in
@@ -2805,34 +4838,73 @@ _raster_msdf_to_slot:
             r_s0 = mem64[req_in + RastRequest.fb]
             mem64[stack + frame.fb] = r_s0
 
-            // met_off = metrics_off + pgid * 32
+            // Check msdf_len (+88) >= 8 and msdf_off (+84) != 0
             a0 := r_s0
-            a1 = 36
+            a1 = 88
             invoke math.read_le32_u
-            r_s1 := res
+            if res <u 8 then
+                res = 0
+                goto .done
+            end
+            a0 := r_s0
+            a1 = 84
+            invoke math.read_le32_u
+            if res == 0 then
+                res = 0
+                goto .done
+            end
+            r_s2 := res                     // msdf_sec
+
+            // Check pgid < desc_count (at msdf_sec + 4)
+            a0 := r_s0
+            a1 := r_s2
+            a1 += 4
+            invoke math.read_le32_u
             t1 = mem64[stack + frame.req]
             t0:32 = mem32[t1 + RastRequest.pgid]
-            t0 <<= 5
-            r_s1 += t0
-            mem64[stack + frame.met_off] = r_s1
+            if t0 >=u res then
+                res = 0
+                goto .done
+            end
 
-            // mch = le16u(fb, met_off + 16)
+            // desc_off = msdf_sec + 8 + pgid * 12
+            r_s1 := t0
+            r_s1 <<= 3
+            t0 <<= 2
+            r_s1 += t0
+            r_s1 += r_s2
+            r_s1 += 8
+            mem64[stack + frame.desc_off] = r_s1
+
+            // ge_off = glyphs_off (+60) + pgid * 24
+            a0 := r_s0
+            a1 = 60
+            invoke math.read_le32_u
+            t1 = mem64[stack + frame.req]
+            t0:32 = mem32[t1 + RastRequest.pgid]
+            a1 := t0
+            t0 <<= 4
+            a1 <<= 3
+            t0 += a1
+            res += t0
+            mem64[stack + frame.ge_off] = res
+
+            // mch = le16u(fb, desc_off + 0)
             a0 := r_s0
             a1 := r_s1
-            a1 += 16
             invoke math.read_le16_u
             movi @t0, 0xFFFF
             if res == t0 then
                 res = 0
                 goto .done
             end
-            r_s2 := res             // mch
+            r_s2 := res                     // mch
 
-            // tw = fb[met_off + 18], th = fb[met_off + 19]
+            // tw = fb[desc_off + 2], th = fb[desc_off + 3]
             t0 := r_s0
             t0 += r_s1
-            r_s3 = mem8[t0 + 18]
-            r_s4 = mem8[t0 + 19]
+            r_s3 = mem8[t0 + 2]
+            r_s4 = mem8[t0 + 3]
             if r_s3 <u 2 then
                 res = 0
                 goto .done
@@ -2844,10 +4916,10 @@ _raster_msdf_to_slot:
             mem64[stack + frame.tw] = r_s3
             mem64[stack + frame.th] = r_s4
 
-            // moff = le32u(fb, met_off + 20)
+            // moff = le32u(fb, desc_off + 4)
             a0 := r_s0
             a1 := r_s1
-            a1 += 20
+            a1 += 4
             invoke math.read_le32_u
             r_s5 := res
 
@@ -2879,9 +4951,9 @@ _raster_msdf_to_slot:
             a1 += r_s5
             mem64[stack + frame.tile] = a1
 
-            // Read face upem (+6), dens (+22), pxr (+24)
+            // Read face upem (+24), dens (+42), pxr (+44)
             a0 := r_s0
-            a1 = 6
+            a1 = 24
             invoke math.read_le16_u
             if res == 0 then
                 res = 0
@@ -2890,7 +4962,7 @@ _raster_msdf_to_slot:
             mem64[stack + frame.upem] = res
 
             a0 := r_s0
-            a1 = 22
+            a1 = 42
             invoke math.read_le16_u
             if res == 0 then
                 res = 0
@@ -2899,7 +4971,7 @@ _raster_msdf_to_slot:
             mem64[stack + frame.dens] = res
 
             a0 := r_s0
-            a1 = 24
+            a1 = 44
             invoke math.read_le16_u
             if res == 0 then
                 res = 0
@@ -2907,18 +4979,21 @@ _raster_msdf_to_slot:
             end
             mem64[stack + frame.pxr] = res
 
-            // Read tx0_fu (+24), ty0_fu (+26), xmin (+4), ymin (+6), xmax (+8), ymax (+10)
+            // Read tx0_fu (desc_off + 8), ty0_fu (desc_off + 10)
             a0 := r_s0
-            a1 := r_s1
-            a1 += 24
+            a1 = mem64[stack + frame.desc_off]
+            a1 += 8
             invoke math.read_le16_s
             mem64[stack + frame.tx0_fu] = res
 
             a0 := r_s0
-            a1 := r_s1
-            a1 += 26
+            a1 = mem64[stack + frame.desc_off]
+            a1 += 10
             invoke math.read_le16_s
             mem64[stack + frame.ty0_fu] = res
+
+            // Switch r_s1 to ge_off for GlyphEntry bbox (+4 x0, +6 y0, +8 x1, +10 y1)
+            r_s1 = mem64[stack + frame.ge_off]
 
             // s16 = (ppem_q6 << 16) / upem
             a0 = mem64[stack + frame.req]
@@ -3375,17 +5450,17 @@ _get_glyph_slot:
             mem64[stack + frame.req] = req_in
 
             // Build 64-bit cache key:
-            //   bits 0..3:   face (4b)
-            //   bits 4..5:   mode (2b)
+            //   bits 0..4:   face_tag (5b: 0..15 primary, 16..31 fallback)
+            //   bit  5:      mode (1b: 0=GRAY, 1=LCD_RGB)
             //   bits 6..7:   phase (2b)
             //   bits 8..12:  flags & (NO_HINT|NO_DARKEN|FORCE_MSDF)
             //   bits 16..31: ppem_q6 (16b)
             //   bits 32..47: pgid (16b)
             key_r:32 = mem32[req_in + RastRequest.face]
-            key_r &= 15
+            key_r &= 31
             t0:32 = mem32[req_in + RastRequest.mode]
-            t0 &= 3
-            t0 <<= 4
+            t0 &= 1
+            t0 <<= 5
             key_r |= t0
             t0:32 = mem32[req_in + RastRequest.phase]
             t0 &= 3
@@ -3398,7 +5473,10 @@ _get_glyph_slot:
             t0 <<= 8
             key_r |= t0
             t0:32 = mem32[req_in + RastRequest.ppem_q6]
-            t0 &= 0xFFFF
+            movi @t1, 0xFFFF
+            if t0 >u t1 then
+                t0 := t1
+            end
             t0 <<= 16
             key_r |= t0
             t0:32 = mem32[req_in + RastRequest.pgid]
@@ -3470,20 +5548,28 @@ _get_glyph_slot:
             mem8[slots + CacheSlot.valid] = t0:32
             mem64[slots + CacheSlot.key] = key_r
 
-            // Choose MTSDF for display sizes (>= 28 ppem) or FLAG_FORCE_MSDF in grayscale mode
+            // Choose MTSDF ONLY when msdf_len > 0 AND grayscale AND (>= 28 ppem or FLAG_FORCE_MSDF);
+            // when msdf_len == 0, outlines are authoritative at ALL pixel sizes!
             t0 = 0
             a2 = mem64[stack + frame.req]
             t1:32 = mem32[a2 + RastRequest.mode]
             if t1 == MODE_GRAY then
-                a0:32 = mem32[a2 + RastRequest.flags]
-                a0 &= FLAG_FORCE_MSDF
-                if a0 ~= 0 then
-                    t0 = 1
-                else
-                    a1:32 = mem32[a2 + RastRequest.ppem_q6]
-                    movi @a2, MSDF_THRESHOLD_Q6
-                    if a1 >=u a2 then
+                a0 = mem64[a2 + RastRequest.fb]
+                a1 = 88                     // FaceHeader.msdf_len
+                invoke math.read_le32_u
+                t0 = 0
+                if res ~= 0 then
+                    a2 = mem64[stack + frame.req]
+                    a0:32 = mem32[a2 + RastRequest.flags]
+                    a0 &= FLAG_FORCE_MSDF
+                    if a0 ~= 0 then
                         t0 = 1
+                    else
+                        a1:32 = mem32[a2 + RastRequest.ppem_q6]
+                        movi @a2, MSDF_THRESHOLD_Q6
+                        if a1 >=u a2 then
+                            t0 = 1
+                        end
                     end
                 end
             end
@@ -4037,10 +6123,11 @@ _blit_glyph_linear:
 // ============================================================================
 
 // init(arg0=service, arg1=pack_ptr, arg2=pack_len, arg3=cache_ptr, arg4=cache_cap) -> ret0=err (0=OK)
+// Strictly atomic: validates all inputs & pack structure before mutating any Service state!
 init:
     do
         let svc_in @ abi.arg0, pack_in @ abi.arg1, plen_in @ abi.arg2, cache_in @ abi.arg3, ccap_in @ abi.arg4
-        let a0 @ abi.arg0, a1 @ abi.arg1
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
         let res @ abi.ret0
         let t0 @ abi.t0, t1 @ abi.t1
 
@@ -4048,23 +6135,6 @@ init:
             res = ERR_INVALID_ARG
             ret
         end
-
-        // Clear valid & counters up front so failed init leaves a clean invalid Service
-        t0 = 0
-        mem32[svc_in + Service.valid] = t0:32
-        mem32[svc_in + Service.num_faces] = t0:32
-        mem32[svc_in + Service.hits] = t0:32
-        mem32[svc_in + Service.misses] = t0:32
-        mem32[svc_in + Service.outline_rasts] = t0:32
-        mem32[svc_in + Service.msdf_rasts] = t0:32
-        mem32[svc_in + Service.resets] = t0:32
-        mem32[svc_in + Service.arena_pos] = t0:32
-        mem32[svc_in + Service.lru_clock] = t0:32
-        movi @t1, 0xFFFFFFFF
-        mem32[svc_in + Service.msdf_cur_face] = t1:32
-        mem32[svc_in + Service.msdf_cur_cid] = t1:32
-        mem32[svc_in + Service.msdf_cur_len] = t0:32
-
         if pack_in == 0 then
             res = ERR_INVALID_ARG
             ret
@@ -4078,330 +6148,422 @@ init:
             res = ERR_CACHE_TOO_SMALL
             ret
         end
-        if plen_in <u 64 then
-            res = ERR_BAD_PACK
-            ret
-        end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(svc: u64, pack: u64, plen: u64, cache: u64, ccap: u64, tot_len: u64, dir_off: u64, lut_off: u64, nfaces: u64, fi: u64, foff: u64, flen: u64, fb: u64, num_g: u64, nL: u64, nR: u64), align 16
-            let pack_r @ abi.s0, fb_r @ abi.s1, flen_r @ abi.s2, fi_r @ abi.s3, tmp_r @ abi.s4, tmp2_r @ abi.s5
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(meta: u8[144]), align 16
+            let svc @ abi.s0, pack @ abi.s1, plen @ abi.s2, cache @ abi.s3, ccap @ abi.s4
 
-            mem64[stack + frame.svc] = svc_in
-            mem64[stack + frame.pack] = pack_in
-            mem64[stack + frame.plen] = plen_in
-            mem64[stack + frame.cache] = cache_in
-            mem64[stack + frame.ccap] = ccap_in
-            pack_r := pack_in
+            svc := svc_in
+            pack := pack_in
+            plen := plen_in
+            cache := cache_in
+            ccap := ccap_in
 
-            // Validate GFNT1 header: magic ("GFNT"), version (1), nfaces (1..MAX_FACES), total_bytes, dir_off, lut_off
-            a0 := pack_r
-            a1 = 0
-            invoke math.read_le32_u
-            movi @t0, GFNT_MAGIC_LE
-            if res ~= t0 then
-                res = ERR_BAD_PACK
+            a0 := pack
+            a1 := plen
+            addr_stack @a2, frame.meta
+            invoke _validate_pack
+            if res ~= OK then
                 goto .done
             end
 
-            a0 := pack_r
-            a1 = 4
-            invoke math.read_le16_u
-            if res ~= GFNT_VERSION then
-                res = ERR_BAD_PACK
-                goto .done
-            end
+            // Validation succeeded: atomically commit new primary pack & reset fallback/counters/cache
+            t0 = 0
+            mem64[svc + Service.fb_pack_ptr] = t0
+            mem64[svc + Service.fb_pack_len] = t0
+            mem32[svc + Service.fb_valid] = t0:32
+            mem32[svc + Service.fb_num_faces] = t0:32
+            mem32[svc + Service.fb_strings_off] = t0:32
+            mem32[svc + Service.fb_strings_len] = t0:32
+            mem32[svc + Service.hits] = t0:32
+            mem32[svc + Service.misses] = t0:32
+            mem32[svc + Service.outline_rasts] = t0:32
+            mem32[svc + Service.msdf_rasts] = t0:32
+            mem32[svc + Service.resets] = t0:32
+            mem32[svc + Service.arena_pos] = t0:32
+            mem32[svc + Service.lru_clock] = t0:32
+            movi @t1, 0xFFFFFFFF
+            mem32[svc + Service.msdf_cur_face] = t1:32
+            mem32[svc + Service.msdf_cur_cid] = t1:32
+            mem32[svc + Service.msdf_cur_len] = t0:32
 
-            a0 := pack_r
-            a1 = 6
-            invoke math.read_le16_u
-            if res == 0 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-            if res >u MAX_FACES then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-            mem64[stack + frame.nfaces] = res
+            mem64[svc + Service.pack_ptr] = pack
+            mem64[svc + Service.pack_len] = plen
+            mem64[svc + Service.cache_ptr] = cache
+            mem64[svc + Service.cache_cap] = ccap
 
-            a0 := pack_r
-            a1 = 8
-            invoke math.read_le32_u
-            if res <u 64 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-            t0 = mem64[stack + frame.plen]
-            if res >u t0 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-            mem64[stack + frame.tot_len] = res
+            // Shared perceptual text contrast LUT from user/lib/gfx/color.asm (never embedded in .gfnt)
+            invoke color.contrast_lut_ptr
+            mem64[svc + Service.cc_ptr] = res
 
-            a0 := pack_r
-            a1 = 12
-            invoke math.read_le32_u
-            mem64[stack + frame.dir_off] = res
-            t0 = mem64[stack + frame.nfaces]
-            t0 <<= 4                // nfaces * 16
-            t0 += res
-            t1 = mem64[stack + frame.tot_len]
-            if t0 >u t1 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-
-            a0 := pack_r
-            a1 = 16
-            invoke math.read_le32_u
-            if res == 0 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-            mem64[stack + frame.lut_off] = res
-            movi @t0, GFNT_LUT_BYTES
-            t0 += res
-            t1 = mem64[stack + frame.tot_len]
-            if t0 >u t1 then
-                res = ERR_BAD_PACK
-                goto .done
-            end
-
-            // Validate every face directory entry and internal face section table bounds!
-            fi_r = 0
-            t0 = mem64[stack + frame.nfaces]
-            while fi_r <u t0 do
-
-                // Read face_off, face_len from directory
-                a0 := pack_r
-                a1 = mem64[stack + frame.dir_off]
-                t0 := fi_r
-                t0 <<= 4
-                a1 += t0
-                invoke math.read_le32_u
-                mem64[stack + frame.foff] = res
-                tmp_r := res
-
-                a0 := pack_r
-                a1 = mem64[stack + frame.dir_off]
-                t0 := fi_r
-                t0 <<= 4
-                a1 += t0
-                a1 += 4
-                invoke math.read_le32_u
-                if res <u 64 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                flen_r := res
-                mem64[stack + frame.flen] = res
-
-                t0 := tmp_r
-                t0 += flen_r
-                t1 = mem64[stack + frame.tot_len]
-                if t0 >u t1 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                fb_r := pack_r
-                fb_r += tmp_r
-                mem64[stack + frame.fb] = fb_r
-
-                // Store validated face offset & length into Service
-                a0 = mem64[stack + frame.svc]
-                t0 := a0
+            addr_stack @a1, frame.meta
+            a2 = 0
+            while a2 <u MAX_FACES do
+                t0 := a1
+                t0 += PackMeta.face_offs
+                t1:32 = mem32[t0 + a2 * 4]
+                t0 := svc
                 t0 += Service.face_offs
-                mem32[t0 + fi_r * 4] = tmp_r:32
-                t0 := a0
+                mem32[t0 + a2 * 4] = t1:32
+
+                t0 := a1
+                t0 += PackMeta.face_lens
+                t1:32 = mem32[t0 + a2 * 4]
+                t0 := svc
                 t0 += Service.face_lens
-                mem32[t0 + fi_r * 4] = flen_r:32
+                mem32[t0 + a2 * 4] = t1:32
 
-                // Check upem (+6) > 0 and num_g (+20) > 0
-                a0 := fb_r
-                a1 = 6
-                invoke math.read_le16_u
-                if res == 0 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                a0 := fb_r
-                a1 = 20
-                invoke math.read_le16_u
-                if res == 0 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                mem64[stack + frame.num_g] = res
-
-                // Validate cmap section (+32): cmap_off >= 64, +516 + ext_cnt*8 <= flen
-                a0 := fb_r
-                a1 = 32
-                invoke math.read_le32_u
-                if res <u 64 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                tmp_r := res
-                t0 := tmp_r
-                t0 += 516
-                if t0 >u flen_r then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                a0 := fb_r
-                a1 := tmp_r
-                a1 += 512
-                invoke math.read_le16_u
-                res <<= 3
-                res += tmp_r
-                res += 516
-                if res >u flen_r then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                // Validate metrics section (+36): metrics_off >= 64, + num_g*32 <= flen
-                a0 := fb_r
-                a1 = 36
-                invoke math.read_le32_u
-                if res <u 64 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                t0 = mem64[stack + frame.num_g]
-                t0 <<= 5
-                res += t0
-                if res >u flen_r then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                // Validate kern section (+40): kern_off >= 64, + 2*c_stride + nL*nR*2 <= flen
-                a0 := fb_r
-                a1 = 26
-                invoke math.read_le16_u
-                mem64[stack + frame.nL] = res
-                a0 := fb_r
-                a1 = 28
-                invoke math.read_le16_u
-                mem64[stack + frame.nR] = res
-
-                a0 := fb_r
-                a1 = 40
-                invoke math.read_le32_u
-                if res <u 64 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                tmp_r := res
-                t0 = mem64[stack + frame.num_g]
-                t0 += 3
-                t0 >>= 2
-                t0 <<= 3            // 2 * c_stride
-                tmp_r += t0
-                t0 = mem64[stack + frame.nL]
-                t1 = mem64[stack + frame.nR]
-                t0 *= t1
-                t0 <<= 1
-                tmp_r += t0
-                if tmp_r >u flen_r then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                // Validate outline section (+44): 64 <= outline_off <= flen
-                a0 := fb_r
-                a1 = 44
-                invoke math.read_le32_u
-                if res <u 64 then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-                if res >u flen_r then
-                    res = ERR_BAD_PACK
-                    goto .done
-                end
-
-                // Validate optional MTSDF section (+48, +52)
-                a0 := fb_r
-                a1 = 48
-                invoke math.read_le32_u
-                if res ~= 0 then
-                    tmp_r := res
-                    if tmp_r <u 64 then
-                        res = ERR_BAD_PACK
-                        goto .done
-                    end
-                    a0 := fb_r
-                    a1 = 52
-                    invoke math.read_le32_u
-                    tmp2_r := res
-                    t0 := tmp_r
-                    t0 += tmp2_r
-                    if t0 >u flen_r then
-                        res = ERR_BAD_PACK
-                        goto .done
-                    end
-                    if tmp2_r >=u 4 then
-                        a0 := fb_r
-                        a1 := tmp_r
-                        invoke math.read_le32_u
-                        t0 := res
-                        t0 <<= 3
-                        t1 := res
-                        t1 <<= 2
-                        t0 += t1
-                        t0 += 4
-                        if t0 >u tmp2_r then
-                            res = ERR_BAD_PACK
-                            goto .done
-                        end
-                    end
-                end
-
-                fi_r += 1
-                t0 = mem64[stack + frame.nfaces]
+                t1 = 0
+                t0 := svc
+                t0 += Service.fb_face_offs
+                mem32[t0 + a2 * 4] = t1:32
+                t0 := svc
+                t0 += Service.fb_face_lens
+                mem32[t0 + a2 * 4] = t1:32
+                a2 += 1
             end
 
-            // Commit initialized Service state
-            a0 = mem64[stack + frame.svc]
-            t0 = mem64[stack + frame.pack]
-            mem64[a0 + Service.pack_ptr] = t0
-            t1 = mem64[stack + frame.plen]
-            mem64[a0 + Service.pack_len] = t1
-            t1 = mem64[stack + frame.cache]
-            mem64[a0 + Service.cache_ptr] = t1
-            t1 = mem64[stack + frame.ccap]
-            mem64[a0 + Service.cache_cap] = t1
+            t0:32 = mem32[a1 + PackMeta.num_faces]
+            mem32[svc + Service.num_faces] = t0:32
+            t0:32 = mem32[a1 + PackMeta.strings_off]
+            mem32[svc + Service.strings_off] = t0:32
+            t0:32 = mem32[a1 + PackMeta.strings_len]
+            mem32[svc + Service.strings_len] = t0:32
 
-            // cc_ptr = pack_ptr + lut_off + GFNT_CC_OFFSET
-            t1 = mem64[stack + frame.lut_off]
-            t0 += t1
-            movi @t1, GFNT_CC_OFFSET
-            t0 += t1
-            mem64[a0 + Service.cc_ptr] = t0
-
-            t0 = mem64[stack + frame.nfaces]
-            mem32[a0 + Service.num_faces] = t0:32
-
-            t0 = mem64[stack + frame.ccap]
+            t0 := ccap
             movi @t1, OFF_ARENA
             t0 -= t1
             movi @t1, 0xFFFFFFFF
             if t0 >u t1 then
                 t0 := t1
             end
-            mem32[a0 + Service.arena_cap] = t0:32
+            mem32[svc + Service.arena_cap] = t0:32
 
+            a0 := svc
             invoke _clear_cache_slots
 
-            a0 = mem64[stack + frame.svc]
             t0 = 1
-            mem32[a0 + Service.valid] = t0:32
+            mem32[svc + Service.valid] = t0:32
             res = OK
         .done:
+        end
+        ret
+    end
+
+// set_fallback(arg0=service, arg1=fb_pack_ptr, arg2=fb_pack_len) -> ret0=err (0=OK)
+// Atomically validates & attaches a secondary read-only GFNT v2 fallback pack (or detaches if ptr==0 && len==0).
+set_fallback:
+    do
+        let svc_in @ abi.arg0, pack_in @ abi.arg1, plen_in @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if svc_in == 0 then
+            res = ERR_INVALID_ARG
+            ret
+        end
+        t0:32 = mem32[svc_in + Service.valid]
+        if t0 == 0 then
+            res = ERR_NOT_INITIALIZED
+            ret
+        end
+
+        if pack_in == 0 then
+            if plen_in == 0 then
+                t0 = 0
+                mem64[svc_in + Service.fb_pack_ptr] = t0
+                mem64[svc_in + Service.fb_pack_len] = t0
+                mem32[svc_in + Service.fb_valid] = t0:32
+                mem32[svc_in + Service.fb_num_faces] = t0:32
+                mem32[svc_in + Service.fb_strings_off] = t0:32
+                mem32[svc_in + Service.fb_strings_len] = t0:32
+                frame save abi.lr, align 16
+                    a0 := svc_in
+                    invoke _clear_cache_slots
+                end
+                res = OK
+                ret
+            end
+            res = ERR_INVALID_ARG
+            ret
+        end
+        if plen_in == 0 then
+            res = ERR_INVALID_ARG
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(meta: u8[144]), align 16
+            let svc @ abi.s0, pack @ abi.s1, plen @ abi.s2
+
+            svc := svc_in
+            pack := pack_in
+            plen := plen_in
+
+            a0 := pack
+            a1 := plen
+            addr_stack @a2, frame.meta
+            invoke _validate_pack
+            if res ~= OK then
+                goto .done
+            end
+
+            mem64[svc + Service.fb_pack_ptr] = pack
+            mem64[svc + Service.fb_pack_len] = plen
+
+            addr_stack @a1, frame.meta
+            a2 = 0
+            while a2 <u MAX_FACES do
+                t0 := a1
+                t0 += PackMeta.face_offs
+                t1:32 = mem32[t0 + a2 * 4]
+                t0 := svc
+                t0 += Service.fb_face_offs
+                mem32[t0 + a2 * 4] = t1:32
+
+                t0 := a1
+                t0 += PackMeta.face_lens
+                t1:32 = mem32[t0 + a2 * 4]
+                t0 := svc
+                t0 += Service.fb_face_lens
+                mem32[t0 + a2 * 4] = t1:32
+                a2 += 1
+            end
+
+            t0:32 = mem32[a1 + PackMeta.num_faces]
+            mem32[svc + Service.fb_num_faces] = t0:32
+            t0:32 = mem32[a1 + PackMeta.strings_off]
+            mem32[svc + Service.fb_strings_off] = t0:32
+            t0:32 = mem32[a1 + PackMeta.strings_len]
+            mem32[svc + Service.fb_strings_len] = t0:32
+
+            t0 = 1
+            mem32[svc + Service.fb_valid] = t0:32
+
+            a0 := svc
+            invoke _clear_cache_slots
+            res = OK
+        .done:
+        end
+        ret
+    end
+
+// resolve_face(arg0=service, arg1=role, arg2=weight, arg3=slant) -> ret0=face_idx (0xFFFFFFFF if uninitialized)
+// Spec 16 §4: checks primary pack first; if no primary face matches `role` and a fallback pack is attached
+// with a matching `role`, returns FACE_FALLBACK_BASE + fb_idx (16 .. 16 + fb_num_faces - 1).
+resolve_face:
+    do
+        let svc_in @ abi.arg0, role_in @ abi.arg1, wt_in @ abi.arg2, slant_in @ abi.arg3
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let res @ abi.ret0, r_pen @ abi.ret1
+        let t0 @ abi.t0
+
+        if svc_in == 0 then
+            movi @res, 0xFFFFFFFF
+            ret
+        end
+        t0:32 = mem32[svc_in + Service.valid]
+        if t0 == 0 then
+            movi @res, 0xFFFFFFFF
+            ret
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+            let svc @ abi.s0, role @ abi.s1, wt @ abi.s2, slant @ abi.s3, pri_idx @ abi.s4
+
+            svc := svc_in
+            role:32 := role_in:32
+            wt:32 := wt_in:32
+            slant:32 := slant_in:32
+
+            a0 = mem64[svc + Service.pack_ptr]
+            a1 := svc
+            a1 += Service.face_offs
+            a2:32 = mem32[svc + Service.num_faces]
+            a3 := role
+            a4 := wt
+            a5 := slant
+            invoke _resolve_face_in_pack
+            pri_idx := res
+
+            // If primary matched requested role (pen < 0x10000000), return primary index
+            movi @t0, 0x10000000
+            if r_pen <u t0 then
+                res := pri_idx
+                goto .done
+            end
+
+            // Spec 16 §4 Step 4: fall through to fallback pack if attached and it has a face matching role
+            t0:32 = mem32[svc + Service.fb_valid]
+            if t0 ~= 0 then
+                a2:32 = mem32[svc + Service.fb_num_faces]
+                if a2 ~= 0 then
+                    a0 = mem64[svc + Service.fb_pack_ptr]
+                    a1 := svc
+                    a1 += Service.fb_face_offs
+                    a3 := role
+                    a4 := wt
+                    a5 := slant
+                    invoke _resolve_face_in_pack
+                    movi @t0, 0x10000000
+                    if r_pen <u t0 then
+                        res += FACE_FALLBACK_BASE
+                        goto .done
+                    end
+                end
+            end
+
+            res := pri_idx
+        .done:
+        end
+        ret
+    end
+
+// face_info(arg0=service, arg1=face_idx, arg2=out_info) -> ret0=err (0=OK)
+face_info:
+    do
+        let svc_in @ abi.arg0, face_in @ abi.arg1, out_in @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1
+        let res @ abi.ret0
+        let t0 @ abi.t0, t1 @ abi.t1
+
+        if svc_in == 0 then
+            res = ERR_INVALID_ARG
+            ret
+        end
+        if out_in == 0 then
+            res = ERR_INVALID_ARG
+            ret
+        end
+        t0:32 = mem32[svc_in + Service.valid]
+        if t0 == 0 then
+            res = ERR_NOT_INITIALIZED
+            ret
+        end
+        face_in:32 := face_in:32
+        if face_in >=u FACE_FALLBACK_BASE then
+            t0:32 = mem32[svc_in + Service.fb_valid]
+            if t0 == 0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
+            t1 := face_in
+            t1 -= FACE_FALLBACK_BASE
+            t0:32 = mem32[svc_in + Service.fb_num_faces]
+            if t1 >=u t0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
+        else
+            t0:32 = mem32[svc_in + Service.num_faces]
+            if face_in >=u t0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
+        end
+
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            let svc @ abi.s0, fb @ abi.s1, out_i @ abi.s2, str_base @ abi.s3
+
+            svc := svc_in
+            out_i := out_in
+
+            if face_in >=u FACE_FALLBACK_BASE then
+                str_base = mem64[svc + Service.fb_pack_ptr]
+                t0:32 = mem32[svc + Service.fb_strings_off]
+                str_base += t0
+            else
+                str_base = mem64[svc + Service.pack_ptr]
+                t0:32 = mem32[svc + Service.strings_off]
+                str_base += t0
+            end
+
+            a0 := svc
+            a1 := face_in
+            invoke _face_slice
+            fb := res
+
+            // family: off(+0), len(+4)
+            a0 := fb
+            a1 = 4
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.family_len] = res:32
+            if res == 0 then
+                t0 = 0
+                mem64[out_i + FaceInfo.family_ptr] = t0
+            else
+                a0 := fb
+                a1 = 0
+                invoke math.read_le32_u
+                res += str_base
+                mem64[out_i + FaceInfo.family_ptr] = res
+            end
+
+            // style: off(+8), len(+6)
+            a0 := fb
+            a1 = 6
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.style_len] = res:32
+            if res == 0 then
+                t0 = 0
+                mem64[out_i + FaceInfo.style_ptr] = t0
+            else
+                a0 := fb
+                a1 = 8
+                invoke math.read_le32_u
+                res += str_base
+                mem64[out_i + FaceInfo.style_ptr] = res
+            end
+
+            // license: off(+12), len(+16)
+            a0 := fb
+            a1 = 16
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.license_len] = res:32
+            if res == 0 then
+                t0 = 0
+                mem64[out_i + FaceInfo.license_ptr] = t0
+            else
+                a0 := fb
+                a1 = 12
+                invoke math.read_le32_u
+                res += str_base
+                mem64[out_i + FaceInfo.license_ptr] = res
+            end
+
+            // role(+18), slant(+19), weight(+20), width_class(+22), kern_format(+23), upem(+24), flags(+46), glyph_count(+48)
+            t0 = mem8[fb + 18]
+            mem32[out_i + FaceInfo.role] = t0:32
+            t0 = mem8[fb + 19]
+            mem32[out_i + FaceInfo.slant] = t0:32
+
+            a0 := fb
+            a1 = 20
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.weight] = res:32
+
+            t0 = mem8[fb + 22]
+            mem32[out_i + FaceInfo.width_class] = t0:32
+            t0 = mem8[fb + 23]
+            mem32[out_i + FaceInfo.kern_format] = t0:32
+
+            a0 := fb
+            a1 = 24
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.upem] = res:32
+
+            a0 := fb
+            a1 = 46
+            invoke math.read_le16_u
+            mem32[out_i + FaceInfo.flags] = res:32
+
+            a0 := fb
+            a1 = 48
+            invoke math.read_le32_u
+            mem32[out_i + FaceInfo.glyph_count] = res:32
+
+            t0 = 0
+            mem32[out_i + FaceInfo._pad] = t0:32
+            res = OK
         end
         ret
     end
@@ -4438,10 +6600,25 @@ line_metrics:
             ret
         end
         face_in:32 := face_in:32
-        t0:32 = mem32[svc_in + Service.num_faces]
-        if face_in >=u t0 then
-            res = ERR_INVALID_FACE
-            ret
+        if face_in >=u FACE_FALLBACK_BASE then
+            t0:32 = mem32[svc_in + Service.fb_valid]
+            if t0 == 0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
+            t1 := face_in
+            t1 -= FACE_FALLBACK_BASE
+            t0:32 = mem32[svc_in + Service.fb_num_faces]
+            if t1 >=u t0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
+        else
+            t0:32 = mem32[svc_in + Service.num_faces]
+            if face_in >=u t0 then
+                res = ERR_INVALID_FACE
+                ret
+            end
         end
         ppem_in:32 := ppem_in:32
         if ppem_in == 0 then
@@ -4460,9 +6637,9 @@ line_metrics:
             invoke _face_slice
             fb := res
 
-            // scale16 = (ppem_q6 << 16) / upem
+            // scale16 = (ppem_q6 << 16) / upem (+24)
             a0 := fb
-            a1 = 6
+            a1 = 24
             invoke math.read_le16_u
             if res == 0 then
                 res = 1000
@@ -4473,9 +6650,9 @@ line_metrics:
             invoke math.divide_unsigned_64
             scale16 := res
 
-            // ascent_px = (((asc * scale16) >>> 16) + 32) >>> 6
+            // ascent_px = (((asc * scale16) >>> 16) + 32) >>> 6 (+26)
             a0 := fb
-            a1 = 8
+            a1 = 26
             invoke math.read_le16_s
             res *= scale16
             res >>>= 16
@@ -4484,9 +6661,9 @@ line_metrics:
             asc_px := res
             mem32[out_m + LineMetrics.ascent_px] = asc_px:32
 
-            // descent_px = ((((-desc) * scale16) >>> 16) + 32) >>> 6
+            // descent_px = ((((-desc) * scale16) >>> 16) + 32) >>> 6 (+28)
             a0 := fb
-            a1 = 10
+            a1 = 28
             invoke math.read_le16_s
             res = -res
             res *= scale16
@@ -4496,9 +6673,9 @@ line_metrics:
             desc_px := res
             mem32[out_m + LineMetrics.descent_px] = desc_px:32
 
-            // line_h_px = ascent_px + descent_px + lg_px
+            // line_h_px = ascent_px + descent_px + lg_px (+30)
             a0 := fb
-            a1 = 12
+            a1 = 30
             invoke math.read_le16_s
             res *= scale16
             res >>>= 16
@@ -4508,9 +6685,9 @@ line_metrics:
             res += desc_px
             mem32[out_m + LineMetrics.line_h_px] = res:32
 
-            // x_height = (((xh * scale16) >>> 16) + 40) >>> 6
+            // x_height = (((xh * scale16) >>> 16) + 40) >>> 6 (+32)
             a0 := fb
-            a1 = 14
+            a1 = 32
             invoke math.read_le16_s
             res *= scale16
             res >>>= 16
@@ -4518,9 +6695,9 @@ line_metrics:
             res >>>= 6
             mem32[out_m + LineMetrics.x_height] = res:32
 
-            // cap_height = (((cap * scale16) >>> 16) + 32) >>> 6
+            // cap_height = (((cap * scale16) >>> 16) + 32) >>> 6 (+34)
             a0 := fb
-            a1 = 16
+            a1 = 34
             invoke math.read_le16_s
             res *= scale16
             res >>>= 16
@@ -4528,16 +6705,19 @@ line_metrics:
             res >>>= 6
             mem32[out_m + LineMetrics.cap_height] = res:32
 
-            // mono_adv: reference advance of 'M' (cp 77), clamped >= 4
+            // mono_adv: reference advance of 'M' (cp 77) at glyphs_off (+60) + g_m * 24, clamped >= 4
             a0 := fb
             a1 = 77
             invoke _cmap_lookup
             asc_px := res           // g_m
 
             a0 := fb
-            a1 = 36
+            a1 = 60
             invoke math.read_le32_u
-            asc_px <<= 5
+            t0 := asc_px
+            asc_px <<= 4
+            t0 <<= 3
+            asc_px += t0
             a1 := res
             a1 += asc_px
             a0 := fb
@@ -4559,7 +6739,7 @@ line_metrics:
 measure_text:
     do
         let svc_in @ abi.arg0, par_in @ abi.arg1, txt_in @ abi.arg2, len_in @ abi.arg3
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
         let res @ abi.ret0, adv @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
 
@@ -4590,9 +6770,10 @@ measure_text:
             ret
         end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(txt: u64, len: u64, met_base: u64, s16: u64, flags: u64, cell_w: u64, use_kern: u64, count_g: u64, ppem_q6: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(svc: u64, txt: u64, len: u64, face: u64, met_base: u64, pri_upem: u64, s16: u64, flags: u64, cell_w: u64, use_kern: u64, count_g: u64, ppem_q6: u64, fb_fb: u64, fb_met_base: u64, fb_upem: u64), align 16
             let fb @ abi.s0, pos @ abi.s1, pen_fu @ abi.s2, prev_g @ abi.s3, cur_g @ abi.s4, cp_r @ abi.s5
 
+            mem64[stack + frame.svc] = svc_in
             mem64[stack + frame.txt] = txt_in
             mem64[stack + frame.len] = len_in
             mem64[stack + frame.ppem_q6] = t0
@@ -4612,29 +6793,98 @@ measure_text:
             end
             mem64[stack + frame.use_kern] = t1
 
+            // Validate & normalize requested face (primary [0..num_faces) or fallback [16..16+fb_num_faces))
+            t0:32 = mem32[par_in + DrawParams.face]
+            if t0 >=u FACE_FALLBACK_BASE then
+                t1:32 = mem32[svc_in + Service.fb_valid]
+                if t1 == 0 then
+                    t0 = 0
+                else
+                    pos := t0
+                    pos -= FACE_FALLBACK_BASE
+                    t1:32 = mem32[svc_in + Service.fb_num_faces]
+                    if pos >=u t1 then
+                        t0 = 0
+                    end
+                end
+            else
+                t1:32 = mem32[svc_in + Service.num_faces]
+                if t0 >=u t1 then
+                    t0 = 0
+                end
+            end
+            mem64[stack + frame.face] = t0
+
             // Resolve face base
             a0 := svc_in
-            a1:32 = mem32[par_in + DrawParams.face]
+            a1 := t0
             invoke _face_slice
             fb := res
 
-            // s16 = (ppem_q6 << 16) / upem
+            // pri_upem (+24), s16 = (ppem_q6 << 16) / upem
             a0 := fb
-            a1 = 6
+            a1 = 24
             invoke math.read_le16_u
             if res == 0 then
                 res = 1000
             end
+            mem64[stack + frame.pri_upem] = res
             a1 := res
             a0 = mem64[stack + frame.ppem_q6]
             a0 <<= 16
             invoke math.divide_unsigned_64
             mem64[stack + frame.s16] = res
 
+            // glyphs_off (+60)
             a0 := fb
-            a1 = 36
+            a1 = 60
             invoke math.read_le32_u
             mem64[stack + frame.met_base] = res
+
+            // Optional secondary fallback face resolution (only when drawing a primary face < FACE_FALLBACK_BASE)
+            t0 = 0
+            mem64[stack + frame.fb_fb] = t0
+            mem64[stack + frame.fb_met_base] = t0
+            mem64[stack + frame.fb_upem] = t0
+            t1 = mem64[stack + frame.face]
+            if t1 <u FACE_FALLBACK_BASE then
+                a0 = mem64[stack + frame.svc]
+                t0:32 = mem32[a0 + Service.fb_valid]
+                if t0 ~= 0 then
+                    a0 := fb
+                    a1 = 20
+                    invoke math.read_le16_u
+                    a4 := res                   // weight
+                    a3 = mem8[fb + 18]          // role
+                    a5 = mem8[fb + 19]          // slant
+                    t0 = mem64[stack + frame.svc]
+                    a2:32 = mem32[t0 + Service.fb_num_faces]
+                    a1 := t0
+                    a1 += Service.fb_face_offs
+                    a0 = mem64[t0 + Service.fb_pack_ptr]
+                    invoke _resolve_face_in_pack
+                    movi @t1, 0xFFFFFFFF
+                    if res ~= t1 then
+                        t0 = mem64[stack + frame.svc]
+                        t1 := t0
+                        t1 += Service.fb_face_offs
+                        a1:32 = mem32[t1 + res * 4]
+                        a0 = mem64[t0 + Service.fb_pack_ptr]
+                        a0 += a1
+                        mem64[stack + frame.fb_fb] = a0
+                        a1 = 24
+                        invoke math.read_le16_u
+                        if res == 0 then
+                            res = 1000
+                        end
+                        mem64[stack + frame.fb_upem] = res
+                        a0 = mem64[stack + frame.fb_fb]
+                        a1 = 60
+                        invoke math.read_le32_u
+                        mem64[stack + frame.fb_met_base] = res
+                    end
+                end
+            end
 
             pen_fu = 0
             movi @prev_g, 0xFFFFFFFF
@@ -4660,13 +6910,32 @@ measure_text:
                 invoke _cmap_lookup
                 cur_g := res
 
+                // Transparent fallback on .notdef (cur_g == 0 && cp_r != 0)
+                a2 = 0                      // use_fb = 0
+                if cur_g == 0 then
+                    if cp_r ~= 0 then
+                        a0 = mem64[stack + frame.fb_fb]
+                        if a0 ~= 0 then
+                            a1 := cp_r
+                            invoke _cmap_lookup
+                            if res ~= 0 then
+                                cur_g := res
+                                a2 = 1
+                            else
+                                a2 = 0
+                            end
+                        end
+                    end
+                end
+
                 t0 = mem64[stack + frame.flags]
                 t0 &= FLAG_MONO_GRID
                 if t0 ~= 0 then
                     t1 = mem64[stack + frame.count_g]
                     t1 += 1
                     mem64[stack + frame.count_g] = t1
-                else
+                    movi @prev_g, 0xFFFFFFFF
+                elseif a2 == 0 then
                     t0 = mem64[stack + frame.use_kern]
                     if t0 ~= 0 then
                         movi @t1, 0xFFFFFFFF
@@ -4678,15 +6947,43 @@ measure_text:
                             pen_fu += res
                         end
                     end
+                    // Read GlyphEntry.advance_w at met_base + cur_g * 24
                     a0 := fb
                     a1 := cur_g
-                    a1 <<= 5
+                    t0 := cur_g
+                    a1 <<= 4
+                    t0 <<= 3
+                    a1 += t0
                     t0 = mem64[stack + frame.met_base]
                     a1 += t0
                     invoke math.read_le16_u
                     pen_fu += res
+                    prev_g := cur_g
+                else
+                    // Fallback glyph advance converted to primary upem
+                    a0 = mem64[stack + frame.fb_fb]
+                    a1 := cur_g
+                    t0 := cur_g
+                    a1 <<= 4
+                    t0 <<= 3
+                    a1 += t0
+                    t0 = mem64[stack + frame.fb_met_base]
+                    a1 += t0
+                    invoke math.read_le16_u
+                    t0 = mem64[stack + frame.pri_upem]
+                    t1 = mem64[stack + frame.fb_upem]
+                    if t0 ~= t1 then
+                        a0 := res
+                        a0 *= t0
+                        a1 := t1
+                        t0 := t1
+                        t0 >>= 1
+                        a0 += t0
+                        invoke math.divide_unsigned_64
+                    end
+                    pen_fu += res
+                    movi @prev_g, 0xFFFFFFFF
                 end
-                prev_g := cur_g
                 t0 = mem64[stack + frame.len]
             end
 
@@ -4749,7 +7046,7 @@ draw_text:
             ret
         end
 
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(req: u8[40], svc: u64, surf: u64, txt: u64, len: u64, face: u64, face_len: u64, ppem_q6: u64, x0_q6: u64, base_y: u64, fg_argb: u64, flags: u64, eff_flags: u64, cell_w: u64, s16: u64, met_base: u64, mode: u64, use_kern: u64, cell_i: u64, cur_x_q6: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(req: u8[40], svc: u64, surf: u64, txt: u64, len: u64, face: u64, face_len: u64, ppem_q6: u64, x0_q6: u64, base_y: u64, fg_argb: u64, flags: u64, eff_flags: u64, cell_w: u64, pri_upem: u64, s16: u64, met_base: u64, mode: u64, use_kern: u64, cell_i: u64, cur_x_q6: u64, fb_fb: u64, fb_flen: u64, fb_ftag: u64, fb_met_base: u64, fb_upem: u64, use_fb: u64), align 16
             let fb @ abi.s0, pos @ abi.s1, pen_fu @ abi.s2, prev_g @ abi.s3, cur_g @ abi.s4, cp_r @ abi.s5
 
             mem64[stack + frame.svc] = svc_in
@@ -4757,14 +7054,29 @@ draw_text:
             mem64[stack + frame.txt] = txt_in
             mem64[stack + frame.len] = len_in
             mem64[stack + frame.x0_q6] = t0
-
-            // Clamp ppem_q6 >= 8 * 64
-            if t1 <u 8 * 64 then
-                t1 = 8 * 64
-            end
+            // Consistent with line_metrics & measure_text (no 8pt clamp -> 6pt Spec 16 §1 exact match!)
             mem64[stack + frame.ppem_q6] = t1
 
+            // Validate & normalize requested face (primary [0..num_faces) or fallback [16..16+fb_num_faces))
             t0:32 = mem32[par_in + DrawParams.face]
+            if t0 >=u FACE_FALLBACK_BASE then
+                t1:32 = mem32[svc_in + Service.fb_valid]
+                if t1 == 0 then
+                    t0 = 0
+                else
+                    pos := t0
+                    pos -= FACE_FALLBACK_BASE
+                    t1:32 = mem32[svc_in + Service.fb_num_faces]
+                    if pos >=u t1 then
+                        t0 = 0
+                    end
+                end
+            else
+                t1:32 = mem32[svc_in + Service.num_faces]
+                if t0 >=u t1 then
+                    t0 = 0
+                end
+            end
             mem64[stack + frame.face] = t0
             t0:32 = mem32[par_in + DrawParams.base_y]
             t0 <<= 32
@@ -4786,30 +7098,90 @@ draw_text:
             fb := res
             mem64[stack + frame.face_len] = ret_b
 
-            // s16 = (ppem_q6 << 16) / upem
+            // pri_upem (+24), s16 = (ppem_q6 << 16) / upem
             a0 := fb
-            a1 = 6
+            a1 = 24
             invoke math.read_le16_u
             if res == 0 then
                 res = 1000
             end
+            mem64[stack + frame.pri_upem] = res
             a1 := res
             a0 = mem64[stack + frame.ppem_q6]
             a0 <<= 16
             invoke math.divide_unsigned_64
             mem64[stack + frame.s16] = res
 
+            // glyphs_off (+60)
             a0 := fb
-            a1 = 36
+            a1 = 60
             invoke math.read_le32_u
             mem64[stack + frame.met_base] = res
 
-            // FLAG_TOP_Y: shift base_y down by rounded ascent
+            // Optional secondary fallback face resolution (only when drawing a primary face < FACE_FALLBACK_BASE)
+            t0 = 0
+            mem64[stack + frame.fb_fb] = t0
+            mem64[stack + frame.fb_flen] = t0
+            mem64[stack + frame.fb_ftag] = t0
+            mem64[stack + frame.fb_met_base] = t0
+            mem64[stack + frame.fb_upem] = t0
+            t1 = mem64[stack + frame.face]
+            if t1 <u FACE_FALLBACK_BASE then
+                a0 = mem64[stack + frame.svc]
+                t0:32 = mem32[a0 + Service.fb_valid]
+                if t0 ~= 0 then
+                    a0 := fb
+                    a1 = 20
+                    invoke math.read_le16_u
+                    a4 := res                   // weight
+                    a3 = mem8[fb + 18]          // role
+                    a5 = mem8[fb + 19]          // slant
+                    t0 = mem64[stack + frame.svc]
+                    a2:32 = mem32[t0 + Service.fb_num_faces]
+                    a1 := t0
+                    a1 += Service.fb_face_offs
+                    a0 = mem64[t0 + Service.fb_pack_ptr]
+                    invoke _resolve_face_in_pack
+                    movi @t1, 0xFFFFFFFF
+                    if res ~= t1 then
+                        t0 := res
+                        t0 |= FACE_FALLBACK_BASE
+                        mem64[stack + frame.fb_ftag] = t0
+
+                        t0 = mem64[stack + frame.svc]
+                        t1 := t0
+                        t1 += Service.fb_face_lens
+                        a2:32 = mem32[t1 + res * 4]
+                        mem64[stack + frame.fb_flen] = a2
+
+                        t1 := t0
+                        t1 += Service.fb_face_offs
+                        a1:32 = mem32[t1 + res * 4]
+                        a0 = mem64[t0 + Service.fb_pack_ptr]
+                        a0 += a1
+                        mem64[stack + frame.fb_fb] = a0
+
+                        a1 = 24
+                        invoke math.read_le16_u
+                        if res == 0 then
+                            res = 1000
+                        end
+                        mem64[stack + frame.fb_upem] = res
+
+                        a0 = mem64[stack + frame.fb_fb]
+                        a1 = 60
+                        invoke math.read_le32_u
+                        mem64[stack + frame.fb_met_base] = res
+                    end
+                end
+            end
+
+            // FLAG_TOP_Y: shift base_y down by rounded ascent (+26)
             t0 = mem64[stack + frame.flags]
             t0 &= FLAG_TOP_Y
             if t0 ~= 0 then
                 a0 := fb
-                a1 = 8
+                a1 = 26
                 invoke math.read_le16_s
                 t1 = mem64[stack + frame.s16]
                 res *= t1
@@ -4885,11 +7257,6 @@ draw_text:
 
             // Pre-fill constant fields of stack-local RastRequest
             addr_stack @a0, frame.req
-            mem64[a0 + RastRequest.fb] = fb
-            t0 = mem64[stack + frame.face_len]
-            mem32[a0 + RastRequest.face_len] = t0:32
-            t0 = mem64[stack + frame.face]
-            mem32[a0 + RastRequest.face] = t0:32
             t0 = mem64[stack + frame.ppem_q6]
             mem32[a0 + RastRequest.ppem_q6] = t0:32
             t0 = mem64[stack + frame.mode]
@@ -4921,14 +7288,60 @@ draw_text:
                 invoke _cmap_lookup
                 cur_g := res
 
-                // Read adv_fu
-                a0 := fb
-                a1 := cur_g
-                a1 <<= 5
-                t0 = mem64[stack + frame.met_base]
-                a1 += t0
-                invoke math.read_le16_u
-                a4 := res           // adv_fu
+                // Transparent fallback on .notdef (cur_g == 0 && cp_r != 0)
+                t0 = 0
+                if cur_g == 0 then
+                    if cp_r ~= 0 then
+                        a0 = mem64[stack + frame.fb_fb]
+                        if a0 ~= 0 then
+                            a1 := cp_r
+                            invoke _cmap_lookup
+                            if res ~= 0 then
+                                cur_g := res
+                                t0 = 1
+                            else
+                                t0 = 0
+                            end
+                        end
+                    end
+                end
+                mem64[stack + frame.use_fb] = t0
+
+                // Read adv_fu (in primary font units)
+                if t0 == 0 then
+                    a0 := fb
+                    a1 := cur_g
+                    t1 := cur_g
+                    a1 <<= 4
+                    t1 <<= 3
+                    a1 += t1
+                    t1 = mem64[stack + frame.met_base]
+                    a1 += t1
+                    invoke math.read_le16_u
+                    a4 := res
+                else
+                    a0 = mem64[stack + frame.fb_fb]
+                    a1 := cur_g
+                    t1 := cur_g
+                    a1 <<= 4
+                    t1 <<= 3
+                    a1 += t1
+                    t1 = mem64[stack + frame.fb_met_base]
+                    a1 += t1
+                    invoke math.read_le16_u
+                    t0 = mem64[stack + frame.pri_upem]
+                    t1 = mem64[stack + frame.fb_upem]
+                    if t0 ~= t1 then
+                        a0 := res
+                        a0 *= t0
+                        a1 := t1
+                        t0 := t1
+                        t0 >>= 1
+                        a0 += t0
+                        invoke math.divide_unsigned_64
+                    end
+                    a4 := res
+                end
 
                 t0 = mem64[stack + frame.flags]
                 t0 &= FLAG_MONO_GRID
@@ -4951,18 +7364,20 @@ draw_text:
                     a1 += t0
                     mem64[stack + frame.cur_x_q6] = a1
                 else
-                    t0 = mem64[stack + frame.use_kern]
-                    if t0 ~= 0 then
-                        movi @t1, 0xFFFFFFFF
-                        if prev_g ~= t1 then
-                            a0 := fb
-                            a1 := prev_g
-                            a2 := cur_g
-                            // Preserve adv_fu across _kern_lookup via cur_x_q6 temp
-                            mem64[stack + frame.cur_x_q6] = a4
-                            invoke _kern_lookup
-                            pen_fu += res
-                            a4 = mem64[stack + frame.cur_x_q6]
+                    t0 = mem64[stack + frame.use_fb]
+                    if t0 == 0 then
+                        t0 = mem64[stack + frame.use_kern]
+                        if t0 ~= 0 then
+                            movi @t1, 0xFFFFFFFF
+                            if prev_g ~= t1 then
+                                a0 := fb
+                                a1 := prev_g
+                                a2 := cur_g
+                                mem64[stack + frame.cur_x_q6] = a4
+                                invoke _kern_lookup
+                                pen_fu += res
+                                a4 = mem64[stack + frame.cur_x_q6]
+                            end
                         end
                     end
                     t0 := pen_fu
@@ -4999,6 +7414,21 @@ draw_text:
                     mem64[stack + frame.cur_x_q6] = a3
 
                     addr_stack @a1, frame.req
+                    t0 = mem64[stack + frame.use_fb]
+                    if t0 == 0 then
+                        mem64[a1 + RastRequest.fb] = fb
+                        t0 = mem64[stack + frame.face_len]
+                        mem32[a1 + RastRequest.face_len] = t0:32
+                        t0 = mem64[stack + frame.face]
+                        mem32[a1 + RastRequest.face] = t0:32
+                    else
+                        t0 = mem64[stack + frame.fb_fb]
+                        mem64[a1 + RastRequest.fb] = t0
+                        t0 = mem64[stack + frame.fb_flen]
+                        mem32[a1 + RastRequest.face_len] = t0:32
+                        t0 = mem64[stack + frame.fb_ftag]
+                        mem32[a1 + RastRequest.face] = t0:32
+                    end
                     mem32[a1 + RastRequest.pgid] = cur_g:32
                     mem32[a1 + RastRequest.phase] = a2:32
                     a0 = mem64[stack + frame.svc]
@@ -5027,7 +7457,13 @@ draw_text:
                         invoke _blit_glyph_linear
                     end
                 end
-                prev_g := cur_g
+
+                t0 = mem64[stack + frame.use_fb]
+                if t0 == 0 then
+                    prev_g := cur_g
+                else
+                    movi @prev_g, 0xFFFFFFFF
+                end
                 t0 = mem64[stack + frame.len]
             end
 
